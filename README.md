@@ -1,1 +1,93 @@
 # WakeUpMoji
+
+WakeUpMojiは、ローカルのWhisperモデルで音声・動画を文字起こしするWindows向けデスクトップアプリです。
+
+## 構成
+
+- Tauri 2: デスクトップウィンドウ、権限、Python sidecarの起動
+- React + TypeScript + Vite: UI、ドラッグ＆ドロップ、進捗・ログ表示
+- Python 3.13 + faster-whisper: FFmpeg前処理、Whisper推論、ファイル出力
+- uv: Python依存管理
+
+PythonはPyInstallerで自己完結型のsidecarへ固め、Tauriのインストーラーへ同梱します。TypeScriptとPythonの通信は、標準入力のJSONと標準出力のJSON Linesです。
+
+## 主な機能
+
+- ファイルやフォルダをウィンドウへドラッグ＆ドロップ
+- AAC、MP3、WAV、FLAC、M4A、MP4、MOV、MKV、WebMなどをFFmpeg経由で処理
+- `E:\WakeUpMoji\models` / `D:\WakeUpMoji\models` のモデルを自動検出
+- 日本語向けモデルを含む複数モデルをアプリ内からダウンロード・選択
+- 元ファイルと同じディレクトリへ同名のMarkdownを既定出力
+- Markdown、TXT、SRT、VTT、JSON出力
+- NVIDIA GPUを自動利用し、利用できないときはCPUへフォールバック
+- 会議や講義向けのノイズ軽減・音量正規化
+- 複数ファイルの連続処理、進捗表示、キャンセル
+
+## 開発環境
+
+- Windows 10/11
+- Node.js 24以上
+- Rust 1.84以上
+- Python 3.13 / uv
+- FFmpeg（`ffmpeg.exe`をPATHに追加）
+- モデル保存用のE:またはD:ドライブ
+
+NVIDIA GPUは任意です。GPUを使う場合は、CTranslate2と互換性のあるCUDA/cuDNNランタイムが必要です。
+
+## 初回セットアップ
+
+```powershell
+npm install
+uv sync --group dev
+```
+
+## デスクトップアプリの開発起動
+
+```powershell
+npm run desktop:dev
+```
+
+このコマンドは先にPython sidecarをビルドしてから、Tauriの開発ウィンドウを起動します。sidecarを作り直す必要がない場合は、次回から`npm run tauri dev`でも起動できます。
+
+## 配布用インストーラー
+
+```powershell
+npm run desktop:build
+```
+
+MSIとNSISインストーラーを生成します。FFmpegは現状PATH上のものを利用し、インストーラーには同梱しません。
+
+## 使い方
+
+1. 「モデル管理」でモデルとE:またはD:の保存先を選び、ダウンロードします。
+2. 音声・動画ファイルまたはフォルダを画面へドロップします。
+3. モデル、言語、出力形式、GPU/CPUなどを選択します。
+4. 「文字起こしを開始」を押します。
+
+既定では、たとえば`録音.mp3`と同じフォルダに`録音.md`を作成します。同名出力がある場合は安全のため停止し、「既存ファイルを上書き」を有効にした場合だけ上書きします。
+
+## モデルの手動配置
+
+CTranslate2変換済み`faster-whisper`モデルを、次のどちらかの直下へフォルダ単位で置けます。
+
+```text
+E:\WakeUpMoji\models\<モデルフォルダ>\
+D:\WakeUpMoji\models\<モデルフォルダ>\
+```
+
+フォルダ内に`model.bin`と`config.json`があれば、アプリのモデル一覧に表示されます。
+
+## テストと検証
+
+```powershell
+uv run pytest
+npm test
+npm run build
+cargo check --manifest-path src-tauri\Cargo.toml
+```
+
+Python sidecar単体のモデル検出確認:
+
+```powershell
+uv run python -m wakeupmoji.cli list-models
+```
