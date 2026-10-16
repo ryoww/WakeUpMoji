@@ -1,7 +1,9 @@
-import { Child, Command } from "@tauri-apps/plugin-shell";
+import { Command } from "@tauri-apps/plugin-shell";
+import type { Child } from "@tauri-apps/plugin-shell";
 import type { ModelState, PythonEvent } from "./types";
 
 const SIDECAR = "binaries/wakeupmoji-python";
+const activeChildren = new Set<Child>();
 
 export type RunningSidecar = {
   child: Child;
@@ -16,6 +18,13 @@ export async function spawnSidecar(
   const command = Command.sidecar(SIDECAR, [operation]);
   const events: PythonEvent[] = [];
   let errorMessage = "";
+  let child: Child | undefined;
+  let finished = false;
+
+  const releaseChild = () => {
+    finished = true;
+    if (child) activeChildren.delete(child);
+  };
 
   command.stdout.on("data", (line) => {
     try {
@@ -41,19 +50,30 @@ export async function spawnSidecar(
     rejectCompletion = reject;
   });
   command.on("close", ({ code }) => {
+    releaseChild();
     if (code === 0) {
       resolveCompletion(events);
     } else {
       rejectCompletion(new Error(errorMessage || `Python sidecarが終了コード ${code} で停止しました。`));
     }
   });
-  command.on("error", (error) => rejectCompletion(new Error(error)));
+  command.on("error", (error) => {
+    releaseChild();
+    rejectCompletion(new Error(error));
+  });
 
-  const child = await command.spawn();
+  child = await command.spawn();
+  if (!finished) activeChildren.add(child);
   if (request !== undefined) {
     await child.write(`${JSON.stringify(request)}\n`);
   }
   return { child, completion };
+}
+
+export async function killAllSidecars(): Promise<void> {
+  const children = [...activeChildren];
+  activeChildren.clear();
+  await Promise.allSettled(children.map((child) => child.kill()));
 }
 
 export async function runSidecar(

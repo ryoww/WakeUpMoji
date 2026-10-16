@@ -11,6 +11,7 @@ try {
     uv run pyinstaller --noconfirm --clean --onefile --name wakeupmoji-python `
         --collect-all faster_whisper `
         --collect-all ctranslate2 `
+        --collect-all hf_xet `
         --collect-all tokenizers `
         --paths python `
         python\wakeupmoji\cli.py

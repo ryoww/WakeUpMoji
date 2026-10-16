@@ -19,7 +19,7 @@ from wakeupmoji.core import (
 
 def test_collect_media_paths_filters_and_deduplicates_supported_files(tmp_path: Path) -> None:
     """What files are accepted when a folder and duplicate file are supplied."""
-    audio = tmp_path / "講義.AAC"
+    audio = tmp_path / "講義.M4A"
     video = tmp_path / "meeting.mkv"
     text = tmp_path / "notes.txt"
     typescript = tmp_path / "app.ts"
@@ -56,7 +56,7 @@ def test_discover_models_requires_faster_whisper_files(tmp_path: Path) -> None:
 
 def test_output_path_defaults_to_source_directory(tmp_path: Path) -> None:
     """What output location is chosen when no override directory is given."""
-    source = tmp_path / "録音.mp3"
+    source = tmp_path / "録音.m4a"
     source.touch()
 
     assert output_path_for(source, "md") == tmp_path / "録音.md"

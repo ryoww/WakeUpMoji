@@ -5,6 +5,7 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-destroy",
     "dialog:allow-open",
     "shell:allow-kill",
     "shell:allow-stdin-write",
@@ -15,7 +16,7 @@
           "name": "binaries/wakeupmoji-python",
           "sidecar": true,
           "args": [
-            { "validator": "^(list-models|scan|download-model|transcribe)$" }
+            { "validator": "^(list-models|diagnostics|scan|download-model|transcribe)$" }
           ]
         }
       ]

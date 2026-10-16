@@ -17,6 +17,7 @@ export type PythonEvent = {
   paths?: string[];
   path?: string;
   outputs?: string[];
+  silent?: string[];
   models?: LocalModel[];
   roots?: string[];
   catalog?: CatalogModel[];

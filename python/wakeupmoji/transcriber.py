@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from wakeupmoji.core import (
+    AudioLevel,
     SegmentData,
     configure_cuda_dll_paths,
     ffmpeg_path,
     has_nvidia_gpu,
+    measure_audio_level,
     output_path_for,
     render_transcript,
 )
@@ -37,6 +39,7 @@ class Transcriber:
         self.options = options
         self.log = log
         self.progress = progress
+        self.silent_sources: list[str] = []
 
     def run(self, sources: Sequence[Path]) -> list[Path]:
         configure_cuda_dll_paths()
@@ -72,35 +75,50 @@ class Transcriber:
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="wakeupmoji-") as temp_dir:
             wav_path = Path(temp_dir) / "audio.wav"
-            self._decode_audio(source, wav_path)
-            raw_segments, info = model.transcribe(
-                str(wav_path),
-                language=self.options.language,
-                beam_size=5,
-                vad_filter=True,
-                condition_on_previous_text=False,
-                compression_ratio_threshold=2.4,
-                no_speech_threshold=0.6,
-            )
-            segments = [
-                SegmentData(float(segment.start), float(segment.end), segment.text.strip())
-                for segment in raw_segments
-                if segment.text.strip()
-            ]
-            language = self.options.language or str(info.language or "auto")
+            level = self._decode_audio(source, wav_path)
+            if level is not None and level.is_silent:
+                self.log(f"警告: {source.name} の音声トラックは無音です。文字起こしをスキップしました。")
+                self.silent_sources.append(source.name)
+                segments: list[SegmentData] = []
+                duration = level.duration
+                language = self.options.language or "unknown"
+            else:
+                raw_segments, info = model.transcribe(
+                    str(wav_path),
+                    language=self.options.language,
+                    beam_size=5,
+                    vad_filter=True,
+                    multilingual=True,
+                    condition_on_previous_text=False,
+                    compression_ratio_threshold=2.4,
+                    no_speech_threshold=0.6,
+                )
+                segments = [
+                    SegmentData(float(segment.start), float(segment.end), segment.text.strip())
+                    for segment in raw_segments
+                    if segment.text.strip()
+                ]
+                if not segments:
+                    self.log(
+                        f"警告: {source.name} から音声区間を検出できませんでした。"
+                        "音量が極端に小さいか、話し声が含まれていない可能性があります。"
+                    )
+                    self.silent_sources.append(source.name)
+                duration = float(info.duration or 0.0)
+                language = self.options.language or str(info.language or "auto")
             content = render_transcript(
                 source,
                 self.options.model_path.name,
                 language,
-                float(info.duration or 0.0),
+                duration,
                 segments,
                 self.options.output_format,
             )
-            output.write_text(content, encoding="utf-8")
+            output.write_text(content, encoding="utf-8", errors="backslashreplace")
         self.log(f"保存しました: {output}")
         return output
 
-    def _decode_audio(self, source: Path, wav_path: Path) -> None:
+    def _decode_audio(self, source: Path, wav_path: Path) -> AudioLevel | None:
         command = [
             ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
             "-vn", "-ac", "1", "-ar", "16000",
@@ -118,3 +136,7 @@ class Transcriber:
         if result.returncode != 0:
             detail = result.stderr.strip() or "不明なFFmpegエラー"
             raise RuntimeError(f"音声の変換に失敗しました: {detail}")
+        try:
+            return measure_audio_level(wav_path)
+        except Exception:
+            return None

@@ -1,26 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Child } from "@tauri-apps/plugin-shell";
 import {
-  CheckCircle2,
-  ChevronRight,
+  Check,
   CircleStop,
   Download,
   FileAudio2,
   FilePlus2,
   FolderOpen,
-  HardDrive,
-  Layers3,
-  ListMusic,
+  Monitor,
+  Moon,
   Play,
   RefreshCw,
+  Sun,
   Trash2,
-  UploadCloud,
-  WandSparkles,
 } from "lucide-react";
-import { loadModels, runSidecar, scanPaths, spawnSidecar } from "./sidecar";
+import { killAllSidecars, loadModels, runSidecar, scanPaths, spawnSidecar } from "./sidecar";
+import { applyThemePreference, loadThemePreference, saveThemePreference } from "./theme";
+import type { ThemePreference } from "./theme";
 import type { ModelState, PythonEvent, TranscriptionRequest } from "./types";
+
+const THEME_OPTIONS: { value: ThemePreference; label: string; Icon: typeof Sun }[] = [
+  { value: "system", label: "システム設定に合わせる", Icon: Monitor },
+  { value: "light", label: "ライトモード", Icon: Sun },
+  { value: "dark", label: "ダークモード", Icon: Moon },
+];
 
 const EMPTY_MODELS: ModelState = { models: [], roots: [], catalog: [] };
 const MEDIA_EXTENSIONS = [
@@ -32,6 +38,12 @@ const MEDIA_EXTENSIONS = [
 
 function fileName(path: string): string {
   return path.split(/[\\/]/).at(-1) ?? path;
+}
+
+function isSupportedMediaPath(path: string): boolean {
+  const name = fileName(path);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && MEDIA_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase());
 }
 
 function App() {
@@ -54,7 +66,13 @@ function App() {
   const [progress, setProgress] = useState(0);
   const [logs, setLogs] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+  const [theme, setTheme] = useState<ThemePreference>(loadThemePreference);
   const activeChild = useRef<Child | null>(null);
+
+  useEffect(() => {
+    applyThemePreference(theme);
+    saveThemePreference(theme);
+  }, [theme]);
 
   const appendLog = useCallback((message: string) => {
     setLogs((current) => [...current.slice(-199), message]);
@@ -75,9 +93,15 @@ function App() {
   const addPaths = useCallback(async (paths: string[]) => {
     if (!paths.length) return;
     try {
-      const discovered = await scanPaths([...files, ...paths]);
-      setFiles(discovered);
-      if (!discovered.length) setNotice("対応する音声・動画ファイルが見つかりませんでした。");
+      const supplied = [...files, ...paths];
+      const discovered = await scanPaths(supplied);
+      const merged = new Map<string, string>();
+      for (const path of [...discovered, ...supplied.filter(isSupportedMediaPath)]) {
+        merged.set(path.toLowerCase(), path);
+      }
+      const accepted = [...merged.values()].sort((left, right) => left.localeCompare(right));
+      setFiles(accepted);
+      if (!accepted.length) setNotice("対応する音声・動画ファイルが見つかりませんでした。");
     } catch (error) {
       setNotice(String(error));
     }
@@ -102,6 +126,20 @@ function App() {
     }).then((stop) => { unlisten = stop; });
     return () => unlisten?.();
   }, [addPaths]);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const appWindow = getCurrentWindow();
+    let closing = false;
+    let unlisten: (() => void) | undefined;
+    void appWindow.onCloseRequested((event) => {
+      if (closing) return;
+      event.preventDefault();
+      closing = true;
+      void killAllSidecars().finally(() => appWindow.destroy());
+    }).then((stop) => { unlisten = stop; });
+    return () => unlisten?.();
+  }, []);
 
   const catalogNote = useMemo(
     () => models.catalog.find((model) => model.repoId === selectedCatalog)?.note ?? "",
@@ -150,8 +188,14 @@ function App() {
       const running = await spawnSidecar("transcribe", request, handleEvent);
       activeChild.current = running.child;
       const events = await running.completion;
-      const count = events.find((event) => event.type === "transcription-complete")?.outputs?.length ?? 0;
-      setNotice(`${count}件の文字起こしを保存しました。`);
+      const complete = events.find((event) => event.type === "transcription-complete");
+      const count = complete?.outputs?.length ?? 0;
+      const silentCount = complete?.silent?.length ?? 0;
+      setNotice(
+        silentCount > 0
+          ? `${count}件を保存しました。うち${silentCount}件は音声を検出できませんでした。`
+          : `${count}件の文字起こしを保存しました。`,
+      );
       setProgress(100);
     } catch (error) {
       setNotice(`文字起こしに失敗しました: ${String(error)}`);
@@ -186,25 +230,33 @@ function App() {
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-mark"><WandSparkles size={22} /></div>
-        <div>
-          <h1>WakeUpMoji</h1>
-          <p>ローカルWhisperで、音声と動画を文字に起こす</p>
+        <div className="theme-switch" role="group" aria-label="外観">
+          {THEME_OPTIONS.map(({ value, label, Icon }) => (
+            <button
+              aria-label={label}
+              aria-pressed={theme === value}
+              className={theme === value ? "active" : ""}
+              key={value}
+              onClick={() => setTheme(value)}
+              title={label}
+              type="button"
+            >
+              <Icon size={15} />
+            </button>
+          ))}
         </div>
-        <div className="privacy-badge"><HardDrive size={15} /> ローカル処理</div>
       </header>
 
       <section className="workspace">
         <article className="panel files-panel">
           <div className="panel-heading">
-            <div><span className="eyebrow">INPUT</span><h2>入力ファイル</h2></div>
+            <h2>入力ファイル</h2>
             <span className="count-badge">{files.length}件</span>
           </div>
           <button className={`drop-zone ${dragging ? "is-dragging" : ""}`} onClick={chooseFiles} type="button">
-            <span className="drop-icon"><UploadCloud size={30} /></span>
             <strong>音声・動画をここにドロップ</strong>
             <small>またはクリックしてファイルを選択</small>
-            <span className="formats">AAC · MP3 · WAV · MP4 · MOV · MKV · WebM など</span>
+            <span className="formats">M4A · AAC · MP3 · WAV · MP4 · MOV · MKV · WebM など</span>
           </button>
           <div className="file-actions">
             <button type="button" onClick={chooseFiles}><FilePlus2 size={16} />ファイル</button>
@@ -213,7 +265,7 @@ function App() {
           </div>
           <div className="file-list">
             {files.length === 0 ? (
-              <div className="empty-state"><ListMusic size={30} /><span>追加したファイルがここに並びます</span></div>
+              <div className="empty-state"><span>ファイルはまだありません</span></div>
             ) : files.map((path) => (
               <div className="file-row" key={path}>
                 <FileAudio2 size={18} />
@@ -238,17 +290,16 @@ function App() {
               <label><span>出力形式</span><select value={outputFormat} onChange={(event) => setOutputFormat(event.target.value)}><option value="md">Markdown</option><option value="txt">TXT</option><option value="srt">SRT</option><option value="vtt">VTT</option><option value="json">JSON</option></select></label>
             </div>
             <label><span>実行デバイス</span><select value={device} onChange={(event) => setDevice(event.target.value)}><option value="auto">自動（NVIDIA GPU優先）</option><option value="cuda">NVIDIA GPU</option><option value="cpu">CPU</option></select></label>
-            <div className="setting-card"><label className="check-row"><input type="checkbox" checked={sameDirectory} onChange={(event) => setSameDirectory(event.target.checked)} /><span><strong>元ファイルと同じフォルダに保存</strong><small>既定の出力先です</small></span></label>{!sameDirectory && <button className="path-button" onClick={chooseOutputDirectory}><FolderOpen size={16} />{outputDirectory ?? "出力フォルダを選択"}</button>}</div>
-            <label className="check-row"><input type="checkbox" checked={enhanceSpeech} onChange={(event) => setEnhanceSpeech(event.target.checked)} /><span><strong>会議・講義向けの音声補正</strong><small>ノイズ軽減と音量の均一化を行います</small></span></label>
-            <label className="check-row"><input type="checkbox" checked={overwrite} onChange={(event) => setOverwrite(event.target.checked)} /><span><strong>既存ファイルを上書き</strong><small>無効時は同名出力があると停止します</small></span></label>
+            <div className="setting-card"><label className="check-row"><input type="checkbox" checked={sameDirectory} onChange={(event) => setSameDirectory(event.target.checked)} /><span>元ファイルと同じフォルダに保存する</span></label>{!sameDirectory && <button className="path-button" onClick={chooseOutputDirectory}><FolderOpen size={16} />{outputDirectory ?? "出力フォルダを選択"}</button>}</div>
+            <label className="check-row"><input type="checkbox" checked={enhanceSpeech} onChange={(event) => setEnhanceSpeech(event.target.checked)} /><span>音声を補正する（ノイズ軽減・音量の均一化）</span></label>
+            <label className="check-row"><input type="checkbox" checked={overwrite} onChange={(event) => setOverwrite(event.target.checked)} /><span>同名の出力ファイルを上書きする</span></label>
           </div>}
 
           {activeTab === "models" && <div className="tab-content form-stack">
-            <div className="model-callout"><Layers3 size={24} /><div><strong>複数モデルを切り替え</strong><span>保存先はE:またはD:ドライブに限定されます。</span></div></div>
             <label><span>ダウンロードするモデル</span><select value={selectedCatalog} onChange={(event) => setSelectedCatalog(event.target.value)}>{models.catalog.map((model) => <option value={model.repoId} key={model.repoId}>{model.label}</option>)}</select><small className="field-note">{catalogNote}</small></label>
-            <label><span>モデル保存先</span><select value={selectedRoot} onChange={(event) => setSelectedRoot(event.target.value)}>{models.roots.map((root) => <option value={root} key={root}>{root}</option>)}</select></label>
-            <button className="download-button" disabled={downloading} onClick={downloadModel}><Download size={17} />{downloading ? "ダウンロード中…" : "モデルをダウンロード"}</button>
-            <div className="installed-models"><span className="eyebrow">INSTALLED</span>{models.models.length ? models.models.map((model) => <div className="installed-row" key={model.path}><CheckCircle2 size={16} /><div><strong>{model.name}</strong><small>{model.path}</small></div></div>) : <p>インストール済みモデルはありません。</p>}</div>
+            <label><span>モデル保存先</span><select value={selectedRoot} onChange={(event) => setSelectedRoot(event.target.value)}>{models.roots.map((root) => <option value={root} key={root}>{root}</option>)}</select><small className="field-note">保存先はE:またはD:ドライブに限定されます。</small></label>
+            <button className="download-button" disabled={downloading} onClick={downloadModel}><Download size={16} />{downloading ? "ダウンロード中…" : "ダウンロード"}</button>
+            <div className="installed-models"><h3>インストール済みモデル</h3>{models.models.length ? models.models.map((model) => <div className="installed-row" key={model.path}><Check size={15} /><div><strong>{model.name}</strong><small>{model.path}</small></div></div>) : <p>ありません。</p>}</div>
           </div>}
 
           {activeTab === "log" && <div className="tab-content log-view">{logs.length ? logs.map((line, index) => <div key={`${index}-${line}`}>{line}</div>) : <span>処理ログはここに表示されます。</span>}</div>}
@@ -256,8 +307,8 @@ function App() {
       </section>
 
       <footer className="action-bar">
-        <div className="progress-wrap"><div className="progress-track"><span style={{ width: `${progress}%` }} /></div><small>{busy ? `処理中 ${progress}%` : "準備完了"}</small></div>
-        {busy ? <button className="cancel-button" onClick={cancelTranscription}><CircleStop size={18} />キャンセル</button> : <button className="start-button" onClick={startTranscription}><Play size={18} fill="currentColor" />文字起こしを開始<ChevronRight size={18} /></button>}
+        <div className="progress-wrap"><div className="progress-track"><span style={{ width: `${progress}%` }} /></div><small>{busy ? `処理中 ${progress}%` : "待機中"}</small></div>
+        {busy ? <button className="cancel-button" onClick={cancelTranscription}><CircleStop size={16} />キャンセル</button> : <button className="start-button" onClick={startTranscription}><Play size={15} fill="currentColor" />文字起こしを開始</button>}
       </footer>
 
       {notice && <div className="toast" role="status"><span>{notice}</span><button onClick={() => setNotice(null)}>閉じる</button></div>}

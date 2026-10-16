@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sysconfig
+import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -21,6 +22,7 @@ MEDIA_EXTENSIONS = frozenset(
     }
 )
 OUTPUT_FORMATS = ("md", "txt", "srt", "vtt", "json")
+SILENT_PEAK_DBFS = -60.0
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,29 @@ class SegmentData:
     start: float
     end: float
     text: str
+
+
+@dataclass(frozen=True)
+class AudioLevel:
+    peak: float
+    rms: float
+    duration: float
+
+    @property
+    def is_silent(self) -> bool:
+        return self.peak < 10 ** (SILENT_PEAK_DBFS / 20)
+
+
+def measure_audio_level(wav_path: Path) -> AudioLevel:
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wav:
+        frames = wav.getnframes()
+        if frames == 0:
+            return AudioLevel(0.0, 0.0, 0.0)
+        samples = np.frombuffer(wav.readframes(frames), dtype="<i2").astype(np.float64) / 32768.0
+        duration = frames / wav.getframerate()
+    return AudioLevel(float(np.abs(samples).max()), float(np.sqrt(np.mean(samples**2))), duration)
 
 
 def available_model_roots() -> list[Path]:

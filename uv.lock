@@ -563,6 +563,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "faster-whisper" },
+    { name = "hf-xet" },
     { name = "huggingface-hub" },
 ]
 
@@ -575,6 +576,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "faster-whisper", specifier = ">=1.2.0" },
+    { name = "hf-xet", specifier = ">=1.6.0" },
     { name = "huggingface-hub", specifier = ">=0.34.0" },
 ]
 
