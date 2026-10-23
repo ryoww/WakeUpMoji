@@ -1,18 +1,28 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import time
+import wave
 from pathlib import Path
 
 import pytest
 
 from wakeupmoji.core import (
     SegmentData,
+    assign_process_to_job,
+    close_job,
+    create_kill_on_close_job,
+    measure_audio_level,
     collect_media_paths,
     discover_models,
     format_timestamp,
     is_supported_media,
     model_directory_name,
     output_path_for,
+    qwen_runtime_python,
     render_transcript,
 )
 
@@ -88,3 +98,130 @@ def test_render_transcript_supports_every_output_format(tmp_path: Path, output_f
     assert "おはようございます。" in rendered
     if output_format == "json":
         assert json.loads(rendered)["segments"][0]["start"] == 0.0
+
+
+def test_discover_models_detects_qwen_asr_directory(tmp_path: Path) -> None:
+    """What marks a transformers-format directory as a Qwen ASR model."""
+    qwen = tmp_path / "Qwen--Qwen3-ASR-1.7B-hf"
+    qwen.mkdir()
+    (qwen / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}), encoding="utf-8")
+    (qwen / "model.safetensors").touch()
+
+    models = discover_models([tmp_path])
+
+    assert [(model.name, model.kind) for model in models] == [("Qwen/Qwen3-ASR-1.7B-hf", "qwen-asr")]
+
+
+def test_model_bin_takes_precedence_over_qwen_config(tmp_path: Path) -> None:
+    """What kind is reported when model.bin and a qwen3_asr config coexist."""
+    model = tmp_path / "ambiguous"
+    model.mkdir()
+    (model / "model.bin").touch()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}), encoding="utf-8")
+
+    assert [item.kind for item in discover_models([tmp_path])] == ["faster-whisper"]
+
+
+def test_discover_models_skips_broken_config_and_keeps_valid_models(tmp_path: Path) -> None:
+    """What happens to model discovery when one config.json is not valid JSON."""
+    broken = tmp_path / "broken"
+    valid = tmp_path / "Systran--faster-whisper-small"
+    broken.mkdir()
+    valid.mkdir()
+    (broken / "config.json").write_text("{not json", encoding="utf-8")
+    (valid / "model.bin").touch()
+    (valid / "config.json").write_text("{}", encoding="utf-8")
+
+    assert [model.name for model in discover_models([tmp_path])] == ["Systran/faster-whisper-small"]
+
+
+def test_qwen_runtime_python_honors_environment_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the Qwen runtime lookup returns for an existing and a missing override path."""
+    interpreter = tmp_path / "python.exe"
+    interpreter.touch()
+
+    monkeypatch.setenv("WAKEUPMOJI_QWEN_PYTHON", str(interpreter))
+    assert qwen_runtime_python() == interpreter
+
+    monkeypatch.setenv("WAKEUPMOJI_QWEN_PYTHON", str(tmp_path / "missing.exe"))
+    assert qwen_runtime_python() is None
+
+
+def test_discover_models_skips_qwen_directory_without_weights(tmp_path: Path) -> None:
+    """What happens to an interrupted download that has only config.json."""
+    qwen = tmp_path / "Qwen--Qwen3-ASR-1.7B-hf"
+    qwen.mkdir()
+    (qwen / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}), encoding="utf-8")
+
+    assert discover_models([tmp_path]) == []
+
+
+@pytest.mark.parametrize(
+    ("present_shards", "listed"),
+    [
+        (["a.safetensors", "b.safetensors"], True),
+        (["a.safetensors"], False),
+        ([], False),
+    ],
+)
+def test_discover_models_lists_sharded_qwen_only_when_every_shard_exists(
+    tmp_path: Path, present_shards: list[str], listed: bool
+) -> None:
+    """What decides whether a sharded Qwen directory is listed: all shards named by the index exist."""
+    qwen = tmp_path / "Qwen--Qwen3-ASR-sharded"
+    qwen.mkdir()
+    (qwen / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}), encoding="utf-8")
+    index = {"weight_map": {"layer.0": "a.safetensors", "layer.1": "b.safetensors"}}
+    (qwen / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    for shard in present_shards:
+        (qwen / shard).touch()
+
+    assert bool(discover_models([tmp_path])) is listed
+
+
+def test_measure_audio_level_reports_peak_rms_and_duration_of_long_recording(tmp_path: Path) -> None:
+    """What peak, rms and duration are measured for a 3 minute recording with one late spike."""
+    import numpy as np
+
+    rate = 16000
+    seconds = 180
+    frames = rate * seconds
+    base, spike = 100, 20000
+    samples = np.full(frames, base, dtype="<i2")
+    samples[frames - 1000] = spike
+    wav_path = tmp_path / "long.wav"
+    with wave.open(str(wav_path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(samples.tobytes())
+
+    level = measure_audio_level(wav_path)
+
+    expected_rms = (((frames - 1) * base**2 + spike**2) / frames) ** 0.5 / 32768.0
+    assert level.peak == pytest.approx(spike / 32768.0)
+    assert level.rms == pytest.approx(expected_rms)
+    assert level.duration == pytest.approx(seconds)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Job objects exist only on Windows")
+def test_closing_kill_on_close_job_terminates_its_process() -> None:
+    """What happens to a process assigned to a kill-on-close job when the job is closed."""
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        job = create_kill_on_close_job()
+        assert job is not None
+        assign_process_to_job(job, process)
+
+        close_job(job)
+
+        deadline = time.monotonic() + 5
+        while process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert process.poll() is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()

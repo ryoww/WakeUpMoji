@@ -6,10 +6,11 @@ import re
 import shutil
 import subprocess
 import sysconfig
+import threading
 import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 
 MEDIA_EXTENSIONS = frozenset(
@@ -23,6 +24,10 @@ MEDIA_EXTENSIONS = frozenset(
 )
 OUTPUT_FORMATS = ("md", "txt", "srt", "vtt", "json")
 SILENT_PEAK_DBFS = -60.0
+MODEL_KIND_FASTER_WHISPER = "faster-whisper"
+MODEL_KIND_QWEN_ASR = "qwen-asr"
+QWEN_RUNTIME_ENV = "WAKEUPMOJI_QWEN_PYTHON"
+LEVEL_BLOCK_FRAMES = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,11 @@ MODEL_CATALOG = (
         "Systran/faster-whisper-small",
         "軽量で高速な多言語モデル",
     ),
+    ModelCatalogEntry(
+        "Qwen3-ASR 1.7B（実験的）",
+        "Qwen/Qwen3-ASR-1.7B-hf",
+        "transformers形式の多言語モデル。別途Qwenランタイム（torch）の用意が必要です",
+    ),
 )
 
 
@@ -65,6 +75,7 @@ MODEL_CATALOG = (
 class LocalModel:
     name: str
     path: Path
+    kind: str = MODEL_KIND_FASTER_WHISPER
 
 
 @dataclass(frozen=True)
@@ -92,9 +103,18 @@ def measure_audio_level(wav_path: Path) -> AudioLevel:
         frames = wav.getnframes()
         if frames == 0:
             return AudioLevel(0.0, 0.0, 0.0)
-        samples = np.frombuffer(wav.readframes(frames), dtype="<i2").astype(np.float64) / 32768.0
-        duration = frames / wav.getframerate()
-    return AudioLevel(float(np.abs(samples).max()), float(np.sqrt(np.mean(samples**2))), duration)
+        rate = wav.getframerate()
+        peak = 0.0
+        square_sum = 0.0
+        # How: block-wise accumulation keeps memory flat regardless of recording length.
+        while True:
+            raw = wav.readframes(LEVEL_BLOCK_FRAMES)
+            if not raw:
+                break
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+            peak = max(peak, float(np.abs(samples).max()))
+            square_sum += float(np.dot(samples, samples))
+    return AudioLevel(peak, float(np.sqrt(square_sum / frames)), frames / rate)
 
 
 def available_model_roots() -> list[Path]:
@@ -128,15 +148,66 @@ def is_faster_whisper_model(path: Path) -> bool:
     return path.is_dir() and (path / "model.bin").is_file() and (path / "config.json").is_file()
 
 
+def _qwen_weights_present(path: Path) -> bool:
+    index_path = path / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return (path / "model.safetensors").is_file()
+    try:
+        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(weight_map, dict) or not weight_map:
+        return False
+    return all((path / str(shard)).is_file() for shard in set(weight_map.values()))
+
+
+def is_qwen_asr_model(path: Path) -> bool:
+    config_path = path / "config.json"
+    if not path.is_dir() or not config_path.is_file() or (path / "model.bin").exists():
+        return False
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # 壊れた config.json 1つでモデル一覧全体を落とさないため。
+        return False
+    if not isinstance(config, dict) or not str(config.get("model_type", "")).startswith("qwen3_asr"):
+        return False
+    # Why not: config.json だけが先に届く中断ダウンロードを、使えるモデルとして列挙しない。
+    return _qwen_weights_present(path)
+
+
+def detect_model_kind(path: Path) -> str | None:
+    if is_faster_whisper_model(path):
+        return MODEL_KIND_FASTER_WHISPER
+    if is_qwen_asr_model(path):
+        return MODEL_KIND_QWEN_ASR
+    return None
+
+
 def discover_models(roots: Iterable[Path] | None = None) -> list[LocalModel]:
     found: list[LocalModel] = []
     for root in roots or available_model_roots():
         if not root.exists():
             continue
         for child in root.iterdir():
-            if is_faster_whisper_model(child):
-                found.append(LocalModel(child.name.replace("--", "/"), child.resolve()))
+            kind = detect_model_kind(child)
+            if kind:
+                found.append(LocalModel(child.name.replace("--", "/"), child.resolve(), kind))
     return sorted(found, key=lambda model: model.name.casefold())
+
+
+def qwen_runtime_python() -> Path | None:
+    override = os.environ.get(QWEN_RUNTIME_ENV)
+    if override:
+        candidate = Path(override)
+        return candidate if candidate.is_file() else None
+    for root in available_model_roots():
+        venv = root.parent / "runtime" / ".venv"
+        for relative in (Path("Scripts") / "python.exe", Path("bin") / "python"):
+            candidate = venv / relative
+            if candidate.is_file():
+                return candidate
+    return None
 
 
 def is_supported_media(path: Path) -> bool:
@@ -249,3 +320,126 @@ def configure_cuda_dll_paths() -> None:
         os.add_dll_directory(str(dll_dir))
     if dll_dirs:
         os.environ["PATH"] = os.pathsep.join([*(str(path) for path in dll_dirs), os.environ.get("PATH", "")])
+
+
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_PROCESS_SET_QUOTA_TERMINATE = 0x0100 | 0x0001
+_SYNCHRONIZE = 0x00100000
+_INFINITE = 0xFFFFFFFF
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    # Why not: ctypes.windll.kernel32 is shared process-wide, so setting argtypes on it clashes with other users.
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    lib.CreateJobObjectW.restype = wintypes.HANDLE
+    lib.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    lib.SetInformationJobObject.restype = wintypes.BOOL
+    lib.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    lib.AssignProcessToJobObject.restype = wintypes.BOOL
+    lib.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    lib.OpenProcess.restype = wintypes.HANDLE
+    lib.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    lib.WaitForSingleObject.restype = wintypes.DWORD
+    lib.CloseHandle.argtypes = [wintypes.HANDLE]
+    lib.CloseHandle.restype = wintypes.BOOL
+    return lib
+
+
+def _extended_limit_structure():
+    import ctypes
+    from ctypes import wintypes
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    return JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+
+
+def create_kill_on_close_job() -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    lib = _kernel32()
+    job = lib.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = _extended_limit_structure()()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not lib.SetInformationJobObject(
+        job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, ctypes.byref(info), ctypes.sizeof(info)
+    ):
+        lib.CloseHandle(job)
+        return None
+    return int(job)
+
+
+def assign_process_to_job(job: int, process: subprocess.Popen) -> None:
+    import ctypes
+
+    lib = _kernel32()
+    handle = lib.OpenProcess(_PROCESS_SET_QUOTA_TERMINATE, False, process.pid)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not lib.AssignProcessToJobObject(job, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        lib.CloseHandle(handle)
+
+
+def close_job(job: int | None) -> None:
+    if job is None:
+        return
+    # How: KILL_ON_JOB_CLOSE means closing the last handle terminates every process in the job.
+    _kernel32().CloseHandle(job)
+
+
+def call_when_parent_exits(callback: Callable[[], None]) -> bool:
+    if os.name != "nt":
+        return False
+    lib = _kernel32()
+    handle = lib.OpenProcess(_SYNCHRONIZE, False, os.getppid())
+    if not handle:
+        return False
+
+    def wait() -> None:
+        try:
+            if lib.WaitForSingleObject(handle, _INFINITE) == 0:
+                callback()
+        finally:
+            lib.CloseHandle(handle)
+
+    threading.Thread(target=wait, name="parent-watch", daemon=True).start()
+    return True

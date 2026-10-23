@@ -5,17 +5,23 @@ import importlib.metadata
 import json
 import os
 import sys
+import _thread
+import time
 from pathlib import Path
 from typing import Any
 
 from wakeupmoji.core import (
     MODEL_CATALOG,
     available_model_roots,
+    call_when_parent_exits,
     collect_media_paths,
     discover_models,
     model_download_path,
+    qwen_runtime_python,
 )
-from wakeupmoji.transcriber import Transcriber, TranscriptionOptions
+from wakeupmoji.transcriber import Transcriber, TranscriptionOptions, terminate_active_workers
+
+PARENT_EXIT_GRACE_SECONDS = 5.0
 
 
 def emit(event_type: str, **payload: Any) -> None:
@@ -55,8 +61,12 @@ def configure_hf_token(token_paths: list[Path] | None = None) -> Path | None:
 def list_models() -> None:
     emit(
         "models",
-        models=[{"name": model.name, "path": str(model.path)} for model in discover_models()],
+        models=[
+            {"name": model.name, "path": str(model.path), "kind": model.kind}
+            for model in discover_models()
+        ],
         roots=[str(root) for root in available_model_roots()],
+        qwenRuntime=str(qwen_runtime) if (qwen_runtime := qwen_runtime_python()) else None,
         catalog=[
             {"label": item.label, "repoId": item.repo_id, "note": item.note}
             for item in MODEL_CATALOG
@@ -124,10 +134,21 @@ def transcribe() -> None:
     emit("transcription-complete", outputs=[str(path) for path in outputs], silent=worker.silent_sources)
 
 
+def shutdown_after_parent_exit() -> None:
+    terminate_active_workers()
+    # How: KeyboardInterrupt on the main thread lets TemporaryDirectory and friends clean up.
+    _thread.interrupt_main()
+    time.sleep(PARENT_EXIT_GRACE_SECONDS)
+    os._exit(1)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
         sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if getattr(sys, "frozen", False):
+        # Why not: skipped outside the frozen exe so tests and dev runs are unaffected.
+        call_when_parent_exits(shutdown_after_parent_exit)
     parser = argparse.ArgumentParser(prog="wakeupmoji-python")
     parser.add_argument(
         "command",
@@ -143,6 +164,9 @@ def main() -> int:
             "transcribe": transcribe,
         }[args.command]()
         return 0
+    except KeyboardInterrupt:
+        # Why not: no emit here, nobody is reading stdout once the parent has gone.
+        return 130
     except Exception as exc:
         emit("error", message=f"{type(exc).__name__}: {exc}")
         return 1

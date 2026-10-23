@@ -69,3 +69,19 @@ def test_configure_hf_token_rejects_multiline_content(
 
     with pytest.raises(ValueError, match="単一行"):
         configure_hf_token([token_path])
+
+
+def test_main_returns_130_silently_when_interrupted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What main returns and prints when a command is interrupted by KeyboardInterrupt."""
+    import wakeupmoji.cli as cli
+
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "argv", ["wakeupmoji-python", "scan"])
+    monkeypatch.setattr(cli, "scan_paths", interrupted)
+
+    assert cli.main() == 130
+    assert capsys.readouterr().out == ""

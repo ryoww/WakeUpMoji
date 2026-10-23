@@ -28,7 +28,7 @@ const THEME_OPTIONS: { value: ThemePreference; label: string; Icon: typeof Sun }
   { value: "dark", label: "ダークモード", Icon: Moon },
 ];
 
-const EMPTY_MODELS: ModelState = { models: [], roots: [], catalog: [] };
+const EMPTY_MODELS: ModelState = { models: [], roots: [], catalog: [], qwenRuntime: null };
 const MEDIA_EXTENSIONS = [
   "3g2", "3gp", "aac", "ac3", "aiff", "alac", "amr", "ape", "avi", "caf", "dts",
   "eac3", "f4a", "f4v", "flac", "flv", "m2ts", "m4a", "m4b", "m4v", "mka", "mkv",
@@ -169,7 +169,7 @@ function App() {
 
   async function startTranscription() {
     if (!files.length) return setNotice("文字起こしするファイルを追加してください。");
-    if (!selectedModel) return setNotice("モデル管理からWhisperモデルをダウンロードしてください。");
+    if (!selectedModel) return setNotice("モデル管理から文字起こしモデルをダウンロードしてください。");
     if (!sameDirectory && !outputDirectory) return setNotice("出力フォルダを選択してください。");
     const request: TranscriptionRequest = {
       inputs: files,
@@ -284,7 +284,7 @@ function App() {
           </nav>
 
           {activeTab === "settings" && <div className="tab-content form-stack">
-            <label><span>Whisperモデル</span><div className="inline-control"><select value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}><option value="">モデルを選択</option>{models.models.map((model) => <option value={model.path} key={model.path}>{model.name}</option>)}</select><button title="モデル一覧を更新" onClick={refreshModels}><RefreshCw size={16} /></button></div></label>
+            <label><span>文字起こしモデル</span><div className="inline-control"><select value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}><option value="">モデルを選択</option>{models.models.map((model) => <option value={model.path} key={model.path}>{model.name}</option>)}</select><button title="モデル一覧を更新" onClick={refreshModels}><RefreshCw size={16} /></button></div>{models.models.some((model) => model.path === selectedModel && model.kind === "qwen-asr") && !models.qwenRuntime && <small className="field-note">Qwenランタイムが見つかりません。</small>}</label>
             <div className="two-columns">
               <label><span>言語</span><select value={language ?? "auto"} onChange={(event) => setLanguage(event.target.value === "auto" ? null : event.target.value)}><option value="ja">日本語</option><option value="auto">自動判定</option><option value="en">英語</option><option value="zh">中国語</option><option value="ko">韓国語</option></select></label>
               <label><span>出力形式</span><select value={outputFormat} onChange={(event) => setOutputFormat(event.target.value)}><option value="md">Markdown</option><option value="txt">TXT</option><option value="srt">SRT</option><option value="vtt">VTT</option><option value="json">JSON</option></select></label>
@@ -299,7 +299,7 @@ function App() {
             <label><span>ダウンロードするモデル</span><select value={selectedCatalog} onChange={(event) => setSelectedCatalog(event.target.value)}>{models.catalog.map((model) => <option value={model.repoId} key={model.repoId}>{model.label}</option>)}</select><small className="field-note">{catalogNote}</small></label>
             <label><span>モデル保存先</span><select value={selectedRoot} onChange={(event) => setSelectedRoot(event.target.value)}>{models.roots.map((root) => <option value={root} key={root}>{root}</option>)}</select><small className="field-note">保存先はE:またはD:ドライブに限定されます。</small></label>
             <button className="download-button" disabled={downloading} onClick={downloadModel}><Download size={16} />{downloading ? "ダウンロード中…" : "ダウンロード"}</button>
-            <div className="installed-models"><h3>インストール済みモデル</h3>{models.models.length ? models.models.map((model) => <div className="installed-row" key={model.path}><Check size={15} /><div><strong>{model.name}</strong><small>{model.path}</small></div></div>) : <p>ありません。</p>}</div>
+            <div className="installed-models"><h3>インストール済みモデル</h3>{models.models.length ? models.models.map((model) => <div className="installed-row" key={model.path}><Check size={15} /><div><strong>{model.name}</strong>{model.kind === "qwen-asr" && <small>Qwen（transformers形式）</small>}<small>{model.path}</small></div></div>) : <p>ありません。</p>}</div>
           </div>}
 
           {activeTab === "log" && <div className="tab-content log-view">{logs.length ? logs.map((line, index) => <div key={`${index}-${line}`}>{line}</div>) : <span>処理ログはここに表示されます。</span>}</div>}

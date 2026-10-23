@@ -23,7 +23,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 vi.mock("./sidecar", () => ({
   killAllSidecars: mocks.killAllSidecars,
-  loadModels: vi.fn().mockResolvedValue({ models: [], roots: ["E:\\WakeUpMoji\\models"], catalog: [] }),
+  loadModels: vi.fn().mockResolvedValue({ models: [], roots: ["E:\\WakeUpMoji\\models"], catalog: [], qwenRuntime: null }),
   scanPaths: mocks.scanPaths,
   runSidecar: vi.fn(),
   spawnSidecar: vi.fn(),

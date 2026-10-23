@@ -95,6 +95,7 @@ export async function loadModels(): Promise<ModelState> {
     models: event.models ?? [],
     roots: event.roots ?? [],
     catalog: event.catalog ?? [],
+    qwenRuntime: event.qwenRuntime ?? null,
   };
 }
 

@@ -17,6 +17,7 @@ PythonはPyInstallerで自己完結型のsidecarへ固め、Tauriのインスト
 - AAC、MP3、WAV、FLAC、M4A、MP4、MOV、MKV、WebMなどをFFmpeg経由で処理
 - `E:\WakeUpMoji\models` / `D:\WakeUpMoji\models` のモデルを自動検出
 - 日本語向けモデルを含む複数モデルをアプリ内からダウンロード・選択
+- `faster-whisper`に加え、Qwen3-ASR（transformers形式）を任意のバックエンドとして選択
 - 元ファイルと同じディレクトリへ同名のMarkdownを既定出力
 - Markdown、TXT、SRT、VTT、JSON出力
 - NVIDIA GPUを自動利用し、利用できないときはCPUへフォールバック
@@ -78,6 +79,22 @@ D:\WakeUpMoji\models\<モデルフォルダ>\
 ```
 
 フォルダ内に`model.bin`と`config.json`があれば、アプリのモデル一覧に表示されます。
+
+## Qwen3-ASR（任意）
+
+`faster-whisper`に加えて、transformers形式の`Qwen/Qwen3-ASR-1.7B-hf`を文字起こしモデルとして選べます。`config.json`の`model_type`が`qwen3_asr`のフォルダを、上と同じモデル保存先に置くと一覧に表示されます。アプリの「モデル管理」からもダウンロードできます。
+
+このモデルはCTranslate2ではなくPyTorchで動くため、torch（約2.9GB）が必要です。sidecarのexeへ同梱すると起動のたびに巨大な展開が発生するので、**torchは別のPythonランタイムに隔離しています。** 次のスクリプトで用意してください。
+
+```powershell
+.\scripts\setup-qwen-runtime.ps1
+```
+
+スクリプトは動作確認済みのバージョンに固定してインストールします。途中で失敗した場合は、同じスクリプトを再実行すれば続きから直せます。
+
+既定では、モデル保存先の隣（`E:\WakeUpMoji\runtime\.venv`など）に作成し、sidecarが自動で見つけます。別の場所に置いた場合は、環境変数`WAKEUPMOJI_QWEN_PYTHON`にその`python.exe`のパスを設定してください。ランタイムが無い状態でQwenモデルを選ぶと、用意の手順を示して停止します。
+
+Qwen3-ASRはWhisperと違いタイムスタンプを返しません。SRTやVTTの時刻は、Silero VADで検出した発話区間の境界から作ります。そのため時刻の粒度は単語単位ではなく発話区間単位です。
 
 ## テストと検証
 

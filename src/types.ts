@@ -1,6 +1,7 @@
 export type LocalModel = {
   name: string;
   path: string;
+  kind: string;
 };
 
 export type CatalogModel = {
@@ -21,12 +22,14 @@ export type PythonEvent = {
   models?: LocalModel[];
   roots?: string[];
   catalog?: CatalogModel[];
+  qwenRuntime?: string | null;
 };
 
 export type ModelState = {
   models: LocalModel[];
   roots: string[];
   catalog: CatalogModel[];
+  qwenRuntime: string | null;
 };
 
 export type TranscriptionRequest = {

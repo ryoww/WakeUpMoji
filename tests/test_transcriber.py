@@ -1,11 +1,24 @@
 from __future__ import annotations
 
+import json
+import sys
+import tempfile
+import threading
+import time
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from wakeupmoji.transcriber import Transcriber, TranscriptionOptions
+import wakeupmoji.transcriber as transcriber_module
+from wakeupmoji.core import AudioLevel
+from wakeupmoji.transcriber import (
+    QwenAsrSession,
+    Transcriber,
+    TranscriptionOptions,
+    terminate_active_workers,
+)
 
 
 class EmptyModel:
@@ -56,3 +69,358 @@ def test_transcriber_detects_language_for_each_audio_segment(
 
     assert model.options["language"] is None
     assert model.options["multilingual"] is True
+
+
+def _silent_logger() -> Transcriber:
+    return Transcriber(
+        TranscriptionOptions(model_path=Path("model")),
+        lambda _message: None,
+        lambda _value, _file_name: None,
+    )
+
+
+class FakeQwenSession:
+    def __init__(self, texts: list[str]) -> None:
+        self.texts = texts
+
+    def transcribe_spans(self, _wav_path, _spans, _log) -> list[str]:
+        return self.texts
+
+
+class FakeStream:
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = list(lines)
+
+    def readline(self) -> str:
+        return self.lines.pop(0) if self.lines else ""
+
+    def read(self) -> str:
+        return "".join(self.lines)
+
+
+def test_speech_spans_converts_vad_samples_to_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What seconds the VAD sample offsets become, and what duration is reported."""
+    wav_path = tmp_path / "audio.wav"
+    with wave.open(str(wav_path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 48000)
+    monkeypatch.setattr(
+        "faster_whisper.vad.get_speech_timestamps",
+        lambda *_args, **_kwargs: [{"start": 16000, "end": 32000}],
+    )
+
+    spans, duration = _silent_logger()._speech_spans(wav_path)
+
+    assert spans == [(1.0, 2.0)]
+    assert duration == 3.0
+
+
+def test_transcribe_qwen_pairs_each_span_with_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What segments are produced when each speech span is paired with its text."""
+    worker = _silent_logger()
+    monkeypatch.setattr(Transcriber, "_speech_spans", lambda *_args: ([(0.0, 1.5), (3.0, 4.2)], 5.0))
+
+    segments, duration, _language = worker._transcribe_qwen(
+        FakeQwenSession(["最初の発話", "次の発話"]), Path("a.mp3"), Path("a.wav")
+    )
+
+    assert [(s.start, s.end, s.text) for s in segments] == [
+        (0.0, 1.5, "最初の発話"),
+        (3.0, 4.2, "次の発話"),
+    ]
+    assert duration == 5.0
+
+
+def test_transcribe_qwen_drops_blank_text_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What happens to a span whose transcription is only whitespace."""
+    worker = _silent_logger()
+    monkeypatch.setattr(Transcriber, "_speech_spans", lambda *_args: ([(0.0, 1.0), (2.0, 3.0)], 4.0))
+
+    segments, _duration, _language = worker._transcribe_qwen(
+        FakeQwenSession(["本文", "   "]), Path("a.mp3"), Path("a.wav")
+    )
+
+    assert [s.text for s in segments] == ["本文"]
+    assert worker.silent_sources == []
+
+
+def test_transcribe_qwen_warns_when_every_span_is_blank(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What is recorded when every speech span comes back empty."""
+    worker = _silent_logger()
+    monkeypatch.setattr(Transcriber, "_speech_spans", lambda *_args: ([(0.0, 1.0), (2.0, 3.0)], 4.0))
+
+    segments, _duration, _language = worker._transcribe_qwen(
+        FakeQwenSession(["", " "]), Path("quiet.mp3"), Path("a.wav")
+    )
+
+    assert segments == []
+    assert worker.silent_sources == ["quiet.mp3"]
+
+
+def test_load_qwen_session_explains_how_to_prepare_missing_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What error is raised when no Qwen runtime is available."""
+    monkeypatch.setattr("wakeupmoji.transcriber.qwen_runtime_python", lambda *_args: None)
+
+    with pytest.raises(RuntimeError, match="WAKEUPMOJI_QWEN_PYTHON"):
+        _silent_logger()._load_qwen_session()
+
+
+def test_qwen_session_read_event_skips_blank_and_broken_lines() -> None:
+    """What event is returned when blank and malformed lines come first."""
+    process = SimpleNamespace(stdout=FakeStream(["\n", "not json\n", '{"type": "ready"}\n']), stderr=None)
+
+    assert QwenAsrSession(process).read_event() == {"type": "ready"}
+
+
+def test_qwen_session_read_event_reports_stderr_when_worker_exits() -> None:
+    """What detail the error carries when the worker exits without replying."""
+    process = SimpleNamespace(stdout=FakeStream([]), stderr=FakeStream(["torch import failed\n"]))
+
+    with pytest.raises(RuntimeError, match="torch import failed"):
+        QwenAsrSession(process).read_event()
+
+
+class NoopQwenSession(FakeQwenSession):
+    def close(self) -> None:
+        pass
+
+    def terminate(self) -> None:
+        pass
+
+
+class SpeechModel:
+    def transcribe(self, _path: str, **_options):
+        segment = SimpleNamespace(start=0.0, end=1.0, text="whisper result")
+        return [segment], SimpleNamespace(language="ja", duration=1.0)
+
+
+def _forbidden(name: str):
+    def fail(*_args, **_kwargs):
+        raise AssertionError(f"{name} must not be called for this model folder")
+
+    return fail
+
+
+def _run_with_model_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path, *, whisper, qwen
+) -> str:
+    source = tmp_path / "talk.mp3"
+    source.touch()
+    monkeypatch.setattr(Transcriber, "_load_faster_whisper", whisper)
+    monkeypatch.setattr(Transcriber, "_load_qwen_session", qwen)
+    monkeypatch.setattr(
+        Transcriber, "_decode_audio", lambda *_args: AudioLevel(peak=0.5, rms=0.1, duration=1.0)
+    )
+    monkeypatch.setattr(Transcriber, "_speech_spans", lambda *_args: ([(0.0, 1.0)], 1.0))
+    worker = Transcriber(
+        TranscriptionOptions(model_path=folder, output_format="md"),
+        lambda _message: None,
+        lambda _value, _file_name: None,
+    )
+
+    outputs = worker.run([source])
+
+    assert outputs == [tmp_path / "talk.md"]
+    return outputs[0].read_text(encoding="utf-8")
+
+
+def test_run_uses_faster_whisper_for_ctranslate2_model_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What backend run uses for a folder with model.bin: faster-whisper only, never Qwen."""
+    folder = tmp_path / "whisper-model"
+    folder.mkdir()
+    (folder / "model.bin").touch()
+    (folder / "config.json").write_text("{}", encoding="utf-8")
+
+    text = _run_with_model_folder(
+        tmp_path,
+        monkeypatch,
+        folder,
+        whisper=lambda _self: (SpeechModel(), "CPU / int8"),
+        qwen=_forbidden("_load_qwen_session"),
+    )
+
+    assert "whisper result" in text
+
+
+def test_run_uses_qwen_for_qwen3_asr_model_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What backend run uses for a qwen3_asr folder with weights: Qwen only, never faster-whisper."""
+    folder = tmp_path / "qwen-model"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}), encoding="utf-8")
+    (folder / "model.safetensors").touch()
+
+    text = _run_with_model_folder(
+        tmp_path,
+        monkeypatch,
+        folder,
+        whisper=_forbidden("_load_faster_whisper"),
+        qwen=lambda _self: (NoopQwenSession(["qwen result"]), "CPU / float32"),
+    )
+
+    assert "qwen result" in text
+
+
+# --- real subprocess protocol -------------------------------------------------
+
+WORKER_TEMPLATE = '''
+import json, sys, time
+
+MODE = {mode!r}
+
+if MODE == "crash":
+    sys.stderr.write("torch import failed\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+init = json.loads(sys.stdin.readline())
+
+def send(**payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+if MODE == "init_error":
+    send(type="error", message="model could not be loaded")
+    sys.exit(1)
+
+send(type="ready", runtime="Fake / test")
+for line in sys.stdin:
+    request = json.loads(line)
+    count = len(request["segments"])
+    if MODE == "hang":
+        time.sleep(60)
+    elif MODE == "short":
+        send(type="texts", texts=["x"] * (count - 1), languages=[])
+    else:
+        send(type="texts", texts=["t%d" % i for i in range(count)], languages=["Japanese"] * count)
+'''
+
+
+@pytest.fixture
+def fake_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Factory that points the transcriber at a stdlib-only fake worker run by a real interpreter."""
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+    monkeypatch.setenv("WAKEUPMOJI_QWEN_PYTHON", sys.executable)
+
+    def install(mode: str) -> Path:
+        script = tmp_path / f"worker_{mode}.py"
+        script.write_text(WORKER_TEMPLATE.format(mode=mode), encoding="utf-8")
+        monkeypatch.setattr(transcriber_module, "qwen_worker_script", lambda: script)
+        return temp_dir
+
+    return install
+
+
+def _leftover_logs(temp_dir: Path) -> list[Path]:
+    return list(temp_dir.glob("wakeupmoji-qwen-*.log"))
+
+
+def test_load_qwen_session_reports_worker_stderr_and_leaves_no_log(fake_worker) -> None:
+    """What error and temp files remain when the worker dies at startup writing to stderr."""
+    temp_dir = fake_worker("crash")
+
+    with pytest.raises(RuntimeError, match="torch import failed"):
+        _silent_logger()._load_qwen_session()
+
+    assert _leftover_logs(temp_dir) == []
+
+
+def test_load_qwen_session_raises_worker_error_event_and_leaves_no_log(fake_worker) -> None:
+    """What error and temp files remain when the worker answers init with an error event."""
+    temp_dir = fake_worker("init_error")
+
+    with pytest.raises(RuntimeError, match="model could not be loaded"):
+        _silent_logger()._load_qwen_session()
+
+    assert _leftover_logs(temp_dir) == []
+
+
+def test_qwen_session_returns_one_text_per_span_and_cleans_up_on_close(fake_worker) -> None:
+    """What a started session returns per request, and that close stops the worker and removes its log."""
+    temp_dir = fake_worker("ok")
+
+    session, runtime = _silent_logger()._load_qwen_session()
+    try:
+        texts = session.transcribe_spans(Path("ignored.wav"), [(0.0, 1.0), (2.0, 3.0), (4.0, 5.0)], lambda _m: None)
+        process = session.process
+    finally:
+        session.close()
+
+    assert runtime == "Fake / test"
+    assert texts == ["t0", "t1", "t2"]
+    assert session.detected_languages == ["Japanese"] * 3
+    assert process.poll() is not None
+    assert _leftover_logs(temp_dir) == []
+
+
+def test_qwen_session_rejects_response_with_fewer_texts_than_spans(fake_worker) -> None:
+    """What error is raised when the worker returns fewer texts than the requested spans."""
+    fake_worker("short")
+
+    session, _runtime = _silent_logger()._load_qwen_session()
+    try:
+        with pytest.raises(RuntimeError, match="一致しません"):
+            session.transcribe_spans(Path("ignored.wav"), [(0.0, 1.0), (2.0, 3.0)], lambda _m: None)
+    finally:
+        session.close()
+
+
+def test_terminate_active_workers_interrupts_a_blocked_request(fake_worker) -> None:
+    """What happens to a request waiting on an unresponsive worker when cancellation terminates workers."""
+    fake_worker("hang")
+
+    session, _runtime = _silent_logger()._load_qwen_session()
+    timer = threading.Timer(0.5, terminate_active_workers)
+    started = time.monotonic()
+    try:
+        timer.start()
+        with pytest.raises(RuntimeError):
+            session.transcribe_spans(Path("ignored.wav"), [(0.0, 1.0)], lambda _m: None)
+        elapsed = time.monotonic() - started
+        assert session.process.wait(timeout=5) is not None
+    finally:
+        timer.cancel()
+        session.close()
+
+    assert elapsed < 10
+
+
+def test_load_qwen_session_names_missing_interpreter_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the error says when WAKEUPMOJI_QWEN_PYTHON points at a path that does not exist."""
+    missing = tmp_path / "no-such-python.exe"
+    monkeypatch.setenv("WAKEUPMOJI_QWEN_PYTHON", str(missing))
+
+    with pytest.raises(RuntimeError) as error:
+        _silent_logger()._load_qwen_session()
+
+    assert str(missing) in str(error.value)
+
+
+def test_close_ignores_failure_to_delete_the_diagnostics_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What happens to close when the temporary log cannot be deleted because it is still locked."""
+    log = tmp_path / "worker.log"
+    diagnostics = log.open("w+", encoding="utf-8")
+    process = SimpleNamespace(poll=lambda: 0, stdout=None, stderr=None)
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(Path, "unlink", locked)
+
+    QwenAsrSession(process, diagnostics=diagnostics).close()
