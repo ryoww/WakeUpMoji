@@ -6,7 +6,9 @@ import json
 import os
 import sys
 import _thread
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +19,15 @@ from wakeupmoji.core import (
     collect_media_paths,
     discover_models,
     model_download_path,
+    pipe_reader,
     qwen_runtime_python,
 )
 from wakeupmoji.transcriber import Transcriber, TranscriptionOptions, terminate_active_workers
 
-PARENT_EXIT_GRACE_SECONDS = 5.0
+SHUTDOWN_GRACE_SECONDS = 5.0
+CANCEL_MESSAGE_TYPE = "cancel"
+CANCEL_POLL_SECONDS = 0.2
+_SHUTDOWN = threading.Lock()
 
 
 def emit(event_type: str, **payload: Any) -> None:
@@ -30,13 +36,61 @@ def emit(event_type: str, **payload: Any) -> None:
 
 def read_request() -> dict[str, Any]:
     binary_stdin = getattr(sys.stdin, "buffer", None)
-    line = binary_stdin.readline().decode("utf-8") if binary_stdin else sys.stdin.readline()
+    source = getattr(binary_stdin, "raw", None) or binary_stdin
+    # How: the raw stream reads one byte at a time, so bytes after the request line (a cancel line) stay in the pipe.
+    line = source.readline().decode("utf-8") if source else sys.stdin.readline()
     if not line:
         raise ValueError("リクエストが標準入力へ送られていません。")
     request = json.loads(line)
     if not isinstance(request, dict):
         raise ValueError("リクエストはJSONオブジェクトである必要があります。")
+    if reader := _stdin_pipe_reader():
+        watch_for_cancel(reader, shut_down)
     return request
+
+
+def _stdin_pipe_reader() -> Callable[[], bytes | None] | None:
+    try:
+        return pipe_reader(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _is_cancel_line(line: bytes) -> bool:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(message, dict) and message.get("type") == CANCEL_MESSAGE_TYPE
+
+
+def watch_for_cancel(
+    read_available: Callable[[], bytes | None],
+    on_cancel: Callable[[], None],
+    poll_seconds: float = CANCEL_POLL_SECONDS,
+) -> threading.Thread:
+    def watch() -> None:
+        pending = b""
+        while True:
+            try:
+                chunk = read_available()
+            except OSError:
+                return
+            if chunk is None:
+                return
+            if not chunk:
+                time.sleep(poll_seconds)
+                continue
+            *lines, pending = (pending + chunk).split(b"\n")
+            if any(_is_cancel_line(line) for line in lines):
+                on_cancel()
+                return
+
+    # Why not: a blocking read. On Windows a pending ReadFile on the stdin pipe makes the
+    # GetFileType that DLL loading calls wait, so every later C-extension import hangs.
+    thread = threading.Thread(target=watch, name="cancel-watch", daemon=True)
+    thread.start()
+    return thread
 
 
 def configure_hf_token(token_paths: list[Path] | None = None) -> Path | None:
@@ -134,11 +188,16 @@ def transcribe() -> None:
     emit("transcription-complete", outputs=[str(path) for path in outputs], silent=worker.silent_sources)
 
 
-def shutdown_after_parent_exit() -> None:
-    terminate_active_workers()
+def shut_down() -> None:
+    # Called from both the cancel request and the parent watcher; only the first call runs.
+    if not _SHUTDOWN.acquire(blocking=False):
+        return
+    # Why not: workers are stopped after the interrupt, otherwise the main thread wakes on
+    # the worker EOF and reports an error before KeyboardInterrupt arrives.
     # How: KeyboardInterrupt on the main thread lets TemporaryDirectory and friends clean up.
     _thread.interrupt_main()
-    time.sleep(PARENT_EXIT_GRACE_SECONDS)
+    terminate_active_workers()
+    time.sleep(SHUTDOWN_GRACE_SECONDS)
     os._exit(1)
 
 
@@ -148,7 +207,7 @@ def main() -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     if getattr(sys, "frozen", False):
         # Why not: skipped outside the frozen exe so tests and dev runs are unaffected.
-        call_when_parent_exits(shutdown_after_parent_exit)
+        call_when_parent_exits(shut_down)
     parser = argparse.ArgumentParser(prog="wakeupmoji-python")
     parser.add_argument(
         "command",
@@ -165,7 +224,7 @@ def main() -> int:
         }[args.command]()
         return 0
     except KeyboardInterrupt:
-        # Why not: no emit here, nobody is reading stdout once the parent has gone.
+        # Why not: no emit here; the parent has either gone or asked for the stop itself.
         return 130
     except Exception as exc:
         emit("error", message=f"{type(exc).__name__}: {exc}")

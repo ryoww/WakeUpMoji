@@ -4,7 +4,11 @@ import App from "./App";
 
 const mocks = vi.hoisted(() => ({
   destroy: vi.fn(),
-  killAllSidecars: vi.fn(),
+  hide: vi.fn(),
+  loadModels: vi.fn(),
+  spawnSidecar: vi.fn(),
+  stopAllSidecars: vi.fn(),
+  stopSidecar: vi.fn(),
   onCloseRequested: vi.fn(),
   onDragDropEvent: vi.fn(),
   scanPaths: vi.fn(),
@@ -17,23 +21,28 @@ vi.mock("@tauri-apps/api/webview", () => ({
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     destroy: mocks.destroy,
+    hide: mocks.hide,
     onCloseRequested: mocks.onCloseRequested,
   }),
 }));
 
 vi.mock("./sidecar", () => ({
-  killAllSidecars: mocks.killAllSidecars,
-  loadModels: vi.fn().mockResolvedValue({ models: [], roots: ["E:\\WakeUpMoji\\models"], catalog: [], qwenRuntime: null }),
+  stopAllSidecars: mocks.stopAllSidecars,
+  stopSidecar: mocks.stopSidecar,
+  loadModels: mocks.loadModels,
   scanPaths: mocks.scanPaths,
   runSidecar: vi.fn(),
-  spawnSidecar: vi.fn(),
+  spawnSidecar: mocks.spawnSidecar,
 }));
 
 describe("App", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.destroy.mockResolvedValue(undefined);
-    mocks.killAllSidecars.mockResolvedValue(undefined);
+    mocks.hide.mockResolvedValue(undefined);
+    mocks.stopAllSidecars.mockResolvedValue(undefined);
+    mocks.stopSidecar.mockResolvedValue(undefined);
+    mocks.loadModels.mockResolvedValue({ models: [], roots: ["E:\\WakeUpMoji\\models"], catalog: [], qwenRuntime: null });
     mocks.onCloseRequested.mockResolvedValue(vi.fn());
     mocks.onDragDropEvent.mockResolvedValue(vi.fn());
     mocks.scanPaths.mockResolvedValue([]);
@@ -56,22 +65,71 @@ describe("App", () => {
     expect(await screen.findByText("0件")).toBeInTheDocument();
   });
 
-  it("stops sidecars and destroys the window when close is requested", async () => {
+  it("hides the window, stops sidecars once, and destroys the window only after they stop", async () => {
     let closeHandler: ((event: { preventDefault: () => void }) => void) | undefined;
     mocks.onCloseRequested.mockImplementation(async (handler) => {
       closeHandler = handler;
       return vi.fn();
     });
+    let finishStopping: () => void = () => undefined;
+    mocks.stopAllSidecars.mockReturnValue(new Promise<void>((resolve) => {
+      finishStopping = resolve;
+    }));
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
-    const preventDefault = vi.fn();
+    const firstPrevent = vi.fn();
+    const secondPrevent = vi.fn();
 
     render(<App />);
     await waitFor(() => expect(closeHandler).toBeDefined());
-    await act(async () => closeHandler?.({ preventDefault }));
-    await waitFor(() => expect(mocks.destroy).toHaveBeenCalledOnce());
+    await act(async () => closeHandler?.({ preventDefault: firstPrevent }));
+    await act(async () => closeHandler?.({ preventDefault: secondPrevent }));
 
-    expect(preventDefault).toHaveBeenCalledOnce();
-    expect(mocks.killAllSidecars).toHaveBeenCalledOnce();
+    expect(firstPrevent).toHaveBeenCalledOnce();
+    expect(secondPrevent).toHaveBeenCalledOnce();
+    expect(mocks.hide).toHaveBeenCalled();
+    expect(mocks.stopAllSidecars).toHaveBeenCalledOnce();
+    expect(mocks.destroy).not.toHaveBeenCalled();
+
+    await act(async () => finishStopping());
+    await waitFor(() => expect(mocks.destroy).toHaveBeenCalledOnce());
+  });
+
+  it("logs a cancellation instead of a failure when a running transcription is cancelled", async () => {
+    let dragHandler: ((event: { payload: { type: string; paths: string[] } }) => void) | undefined;
+    mocks.onDragDropEvent.mockImplementation(async (handler) => {
+      dragHandler = handler;
+      return vi.fn();
+    });
+    mocks.loadModels.mockResolvedValue({
+      models: [{ name: "model", path: "E:\\models\\model", kind: "faster-whisper" }],
+      roots: ["E:\\WakeUpMoji\\models"],
+      catalog: [],
+      qwenRuntime: null,
+    });
+    const child = { kill: vi.fn(), write: vi.fn() };
+    let rejectCompletion: (reason: Error) => void = () => undefined;
+    const completion = new Promise<never>((_resolve, reject) => {
+      rejectCompletion = reject;
+    });
+    mocks.spawnSidecar.mockResolvedValue({ child, completion });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+
+    render(<App />);
+    await waitFor(() => expect(dragHandler).toBeDefined());
+    await act(async () => dragHandler?.({
+      payload: { type: "drop", paths: ["C:\\recordings\\meeting.m4a"] },
+    }));
+    await screen.findByText("meeting.m4a");
+    await waitFor(() => expect(mocks.loadModels).toHaveBeenCalled());
+    fireEvent.click(await screen.findByRole("button", { name: /文字起こしを開始/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /キャンセル/ }));
+
+    await waitFor(() => expect(mocks.stopSidecar).toHaveBeenCalledWith(child));
+    await act(async () => rejectCompletion(new Error("exit code 130")));
+
+    expect(await screen.findByText("処理をキャンセルしました。")).toBeInTheDocument();
+    expect(screen.queryByText(/文字起こしに失敗しました/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /文字起こしを開始/ })).toBeInTheDocument();
   });
 
   it("keeps a dropped m4a file when the sidecar scan returns no paths", async () => {

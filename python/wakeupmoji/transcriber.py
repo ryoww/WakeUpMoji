@@ -38,6 +38,8 @@ ProgressCallback = Callable[[int, str], None]
 QWEN_MAX_SEGMENT_SECONDS = 28.0
 
 _ACTIVE_SESSIONS: weakref.WeakSet = weakref.WeakSet()
+_ACTIVE_PROCESSES: set[subprocess.Popen] = set()
+_ACTIVE_PROCESSES_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -51,10 +53,41 @@ class TranscriptionOptions:
     overwrite: bool = False
 
 
+def run_stoppable(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    # Why not subprocess.run: on Windows its wait swallows interrupt_main, so the stop
+    # handler has to kill the child to release the wait.
+    process = subprocess.Popen(
+        list(command),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    with _ACTIVE_PROCESSES_LOCK:
+        _ACTIVE_PROCESSES.add(process)
+    try:
+        stdout, stderr = process.communicate()
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        with _ACTIVE_PROCESSES_LOCK:
+            _ACTIVE_PROCESSES.discard(process)
+    return subprocess.CompletedProcess(list(command), process.returncode, stdout, stderr)
+
+
 def terminate_active_workers() -> None:
     for session in list(_ACTIVE_SESSIONS):
         try:
             session.terminate()
+        except Exception:
+            pass
+    with _ACTIVE_PROCESSES_LOCK:
+        processes = list(_ACTIVE_PROCESSES)
+    for process in processes:
+        try:
+            process.kill()
         except Exception:
             pass
 
@@ -397,13 +430,7 @@ class Transcriber:
         if self.options.enhance_speech:
             command.extend(["-af", "highpass=f=100,lowpass=f=6500,afftdn=nr=18:nf=-40,dynaudnorm=f=250:g=15"])
         command.extend(["-c:a", "pcm_s16le", str(wav_path)])
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            text=True,
-            check=False,
-        )
+        result = run_stoppable(command)
         if result.returncode != 0:
             detail = result.stderr.strip() or "不明なFFmpegエラー"
             raise RuntimeError(f"音声の変換に失敗しました: {detail}")

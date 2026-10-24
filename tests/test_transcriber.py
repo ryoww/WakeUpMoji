@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import wave
@@ -17,6 +20,7 @@ from wakeupmoji.transcriber import (
     QwenAsrSession,
     Transcriber,
     TranscriptionOptions,
+    run_stoppable,
     terminate_active_workers,
 )
 
@@ -424,3 +428,74 @@ def test_close_ignores_failure_to_delete_the_diagnostics_log(
     monkeypatch.setattr(Path, "unlink", locked)
 
     QwenAsrSession(process, diagnostics=diagnostics).close()
+
+
+PYTHON_DIR = Path(__file__).resolve().parents[1] / "python"
+SLEEP_COMMAND = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+
+def test_run_stoppable_returns_what_subprocess_run_would() -> None:
+    """What result is returned for a finished command with output and a failing exit code."""
+    script = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
+
+    result = run_stoppable([sys.executable, "-c", script])
+
+    assert result.returncode == 3
+    assert result.stdout.strip() == "out"
+    assert result.stderr.strip() == "err"
+
+
+def test_terminate_active_workers_stops_a_running_stoppable_command() -> None:
+    """What happens to a long external command when active workers are terminated."""
+    results: list[subprocess.CompletedProcess[str]] = []
+    thread = threading.Thread(target=lambda: results.append(run_stoppable(SLEEP_COMMAND)), daemon=True)
+    thread.start()
+    try:
+        time.sleep(1.0)
+        terminate_active_workers()
+        thread.join(timeout=10)
+    finally:
+        terminate_active_workers()
+
+    assert not thread.is_alive()
+    assert results and results[0].returncode != 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows interrupt behaviour")
+def test_cancel_during_external_conversion_cleans_up_without_waiting_for_forced_exit() -> None:
+    """What happens to the temp directory when cancel arrives while an external command runs."""
+    script = textwrap.dedent(
+        """
+        import sys, tempfile, threading, time
+        from wakeupmoji import cli
+        from wakeupmoji.transcriber import run_stoppable
+
+        def cancel_later():
+            time.sleep(1)
+            cli.shut_down()
+
+        threading.Thread(target=cancel_later, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="wakeupmoji-test-") as directory:
+                print(directory, flush=True)
+                run_stoppable([sys.executable, "-c", "import time; time.sleep(60)"])
+        except KeyboardInterrupt:
+            raise SystemExit(130)
+        """
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(PYTHON_DIR)},
+    )
+    try:
+        assert child.stdout is not None
+        directory = Path(child.stdout.readline().decode("utf-8").strip())
+        child.wait(timeout=4 + 1)
+    finally:
+        child.kill()
+        child.wait()
+
+    assert child.returncode == 130
+    assert not directory.exists()

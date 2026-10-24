@@ -347,6 +347,15 @@ def _kernel32():
     lib.WaitForSingleObject.restype = wintypes.DWORD
     lib.CloseHandle.argtypes = [wintypes.HANDLE]
     lib.CloseHandle.restype = wintypes.BOOL
+    lib.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    lib.PeekNamedPipe.restype = wintypes.BOOL
     return lib
 
 
@@ -424,6 +433,38 @@ def close_job(job: int | None) -> None:
         return
     # How: KILL_ON_JOB_CLOSE means closing the last handle terminates every process in the job.
     _kernel32().CloseHandle(job)
+
+
+def pipe_reader(fd: int) -> Callable[[], bytes | None] | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return None
+    lib = _kernel32()
+
+    def available() -> int | None:
+        count = wintypes.DWORD(0)
+        if not lib.PeekNamedPipe(handle, None, 0, None, ctypes.byref(count), None):
+            return None
+        return count.value
+
+    if available() is None:
+        return None
+
+    def read_available() -> bytes | None:
+        count = available()
+        if count is None:
+            return None
+        # How: reading exactly the peeked count never blocks.
+        return os.read(fd, count) if count else b""
+
+    return read_available
 
 
 def call_when_parent_exits(callback: Callable[[], None]) -> bool:

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -225,3 +226,45 @@ def test_closing_kill_on_close_job_terminates_its_process() -> None:
         if process.poll() is None:
             process.kill()
         process.wait()
+
+
+windows_only = pytest.mark.skipif(os.name != "nt", reason="requires Windows pipes")
+
+
+def _call_with_timeout(func):
+    result: list = []
+    thread = threading.Thread(target=lambda: result.append(func()), daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "call blocked"
+    return result[0]
+
+
+@windows_only
+def test_pipe_reader_is_unavailable_for_regular_files(tmp_path: Path) -> None:
+    """What happens when stdin is a file rather than a pipe."""
+    from wakeupmoji.core import pipe_reader
+
+    with open(tmp_path / "in.txt", "wb") as handle:
+        assert pipe_reader(handle.fileno()) is None
+
+
+@windows_only
+def test_pipe_reader_returns_only_what_has_arrived_without_blocking() -> None:
+    """What a pipe reader returns before data, after data, and after the writer closes."""
+    from wakeupmoji.core import pipe_reader
+
+    read_fd, write_fd = os.pipe()
+    try:
+        reader = _call_with_timeout(lambda: pipe_reader(read_fd))
+        assert reader is not None
+        assert _call_with_timeout(reader) == b""
+        os.write(write_fd, b"abc\n")
+        assert _call_with_timeout(reader) == b"abc\n"
+        os.close(write_fd)
+        write_fd = -1
+        assert _call_with_timeout(reader) is None
+    finally:
+        if write_fd != -1:
+            os.close(write_fd)
+        os.close(read_fd)

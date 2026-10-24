@@ -3,7 +3,10 @@ import type { Child } from "@tauri-apps/plugin-shell";
 import type { ModelState, PythonEvent } from "./types";
 
 const SIDECAR = "binaries/wakeupmoji-python";
-const activeChildren = new Set<Child>();
+const STOP_TIMEOUT_MS = 15_000;
+const CANCEL_LINE = `${JSON.stringify({ type: "cancel" })}\n`;
+// Each value resolves once that process has closed or errored.
+const activeChildren = new Map<Child, Promise<void>>();
 
 export type RunningSidecar = {
   child: Child;
@@ -21,8 +24,14 @@ export async function spawnSidecar(
   let child: Child | undefined;
   let finished = false;
 
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+
   const releaseChild = () => {
     finished = true;
+    resolveClosed();
     if (child) activeChildren.delete(child);
   };
 
@@ -63,17 +72,32 @@ export async function spawnSidecar(
   });
 
   child = await command.spawn();
-  if (!finished) activeChildren.add(child);
+  if (!finished) activeChildren.set(child, closed);
   if (request !== undefined) {
     await child.write(`${JSON.stringify(request)}\n`);
   }
   return { child, completion };
 }
 
-export async function killAllSidecars(): Promise<void> {
-  const children = [...activeChildren];
-  activeChildren.clear();
-  await Promise.allSettled(children.map((child) => child.kill()));
+export async function stopSidecar(child: Child, timeoutMs = STOP_TIMEOUT_MS): Promise<void> {
+  const closed = activeChildren.get(child);
+  if (!closed) return;
+  // Why not kill(): it ends only the bootloader, which then cannot remove its extraction folder.
+  await child.write(CANCEL_LINE).catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([closed.then(() => "closed" as const), timedOut]);
+    if (result === "timeout") await child.kill();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function stopAllSidecars(): Promise<void> {
+  await Promise.allSettled([...activeChildren.keys()].map((child) => stopSidecar(child)));
 }
 
 export async function runSidecar(

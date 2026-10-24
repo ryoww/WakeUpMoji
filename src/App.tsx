@@ -17,7 +17,7 @@ import {
   Sun,
   Trash2,
 } from "lucide-react";
-import { killAllSidecars, loadModels, runSidecar, scanPaths, spawnSidecar } from "./sidecar";
+import { loadModels, runSidecar, scanPaths, spawnSidecar, stopAllSidecars, stopSidecar } from "./sidecar";
 import { applyThemePreference, loadThemePreference, saveThemePreference } from "./theme";
 import type { ThemePreference } from "./theme";
 import type { ModelState, PythonEvent, TranscriptionRequest } from "./types";
@@ -68,6 +68,7 @@ function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemePreference>(loadThemePreference);
   const activeChild = useRef<Child | null>(null);
+  const cancelRequested = useRef(false);
 
   useEffect(() => {
     applyThemePreference(theme);
@@ -133,10 +134,13 @@ function App() {
     let closing = false;
     let unlisten: (() => void) | undefined;
     void appWindow.onCloseRequested((event) => {
-      if (closing) return;
+      // Why not: letting a second close through would destroy the window, and the shell plugin
+      // would then kill the bootloader, leaving its extraction folder behind.
       event.preventDefault();
+      if (closing) return;
       closing = true;
-      void killAllSidecars().finally(() => appWindow.destroy());
+      void appWindow.hide().catch(() => undefined);
+      void stopAllSidecars().finally(() => appWindow.destroy());
     }).then((stop) => { unlisten = stop; });
     return () => unlisten?.();
   }, []);
@@ -198,18 +202,28 @@ function App() {
       );
       setProgress(100);
     } catch (error) {
-      setNotice(`文字起こしに失敗しました: ${String(error)}`);
+      if (cancelRequested.current) {
+        appendLog("処理をキャンセルしました。");
+      } else {
+        setNotice(`文字起こしに失敗しました: ${String(error)}`);
+      }
     } finally {
+      cancelRequested.current = false;
       activeChild.current = null;
       setBusy(false);
     }
   }
 
   async function cancelTranscription() {
-    await activeChild.current?.kill();
-    appendLog("処理をキャンセルしました。");
-    activeChild.current = null;
-    setBusy(false);
+    const child = activeChild.current;
+    if (!child || cancelRequested.current) return;
+    cancelRequested.current = true;
+    appendLog("キャンセルしています…");
+    try {
+      await stopSidecar(child);
+    } catch (error) {
+      appendLog(String(error));
+    }
   }
 
   async function downloadModel() {
