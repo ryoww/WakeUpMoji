@@ -25,6 +25,7 @@ from wakeupmoji.core import (
     detect_model_kind,
     ffmpeg_path,
     has_nvidia_gpu,
+    language_candidates,
     measure_audio_level,
     output_path_for,
     qwen_runtime_python,
@@ -35,7 +36,9 @@ from wakeupmoji.core import (
 LogCallback = Callable[[str], None]
 ProgressCallback = Callable[[int, str], None]
 
-QWEN_MAX_SEGMENT_SECONDS = 28.0
+MAX_SPAN_SECONDS = 28.0
+LANGUAGE_AMBIGUITY_MARGIN = 0.6
+LOGPROB_SWITCH_MARGIN = 0.1
 
 _ACTIVE_SESSIONS: weakref.WeakSet = weakref.WeakSet()
 _ACTIVE_PROCESSES: set[subprocess.Popen] = set()
@@ -218,6 +221,7 @@ class Transcriber:
         self.model_kind = MODEL_KIND_FASTER_WHISPER
 
     def run(self, sources: Sequence[Path]) -> list[Path]:
+        language_candidates(self.options.language)
         configure_cuda_dll_paths()
         model, runtime = self._load_model()
         self.log(f"モデルを読み込みました（{runtime}）")
@@ -310,8 +314,10 @@ class Transcriber:
         init = {
             "modelPath": str(self.options.model_path),
             "device": self.options.device,
-            "language": self.options.language,
+            "language": None if language_candidates(self.options.language) else self.options.language,
         }
+        if language_candidates(self.options.language):
+            self.log("Qwen3-ASR では「日本語＋英語」を指定できないため、言語を自動判定して文字起こしします。")
         try:
             process.stdin.write(f"{json.dumps(init, ensure_ascii=True)}\n")
             process.stdin.flush()
@@ -361,6 +367,9 @@ class Transcriber:
         return output
 
     def _transcribe_faster_whisper(self, model, source: Path, wav_path: Path):
+        candidates = language_candidates(self.options.language)
+        if candidates:
+            return self._transcribe_by_span(model, source, wav_path, candidates)
         raw_segments, info = model.transcribe(
             str(wav_path),
             language=self.options.language,
@@ -380,6 +389,68 @@ class Transcriber:
             self._warn_no_speech(source)
         return segments, float(info.duration or 0.0), self.options.language or str(info.language or "auto")
 
+    def _transcribe_by_span(self, model, source: Path, wav_path: Path, candidates: tuple[str, ...]):
+        spans, duration = self._speech_spans(wav_path)
+        if not spans:
+            self._warn_no_speech(source)
+            return [], duration, self.options.language
+        self.log(f"{len(spans)} 個の発話区間を検出しました")
+        audio, rate = self._read_wav(wav_path)
+        segments: list[SegmentData] = []
+        counts = {code: 0 for code in candidates}
+        switched = 0
+        total = len(spans)
+        for done, (start, end) in enumerate(spans, start=1):
+            chunk = audio[int(start * rate):int(end * rate)]
+            probabilities = dict(model.detect_language(audio=chunk)[2])
+            ranked = sorted(candidates, key=lambda code: probabilities.get(code, 0.0), reverse=True)
+            language = ranked[0]
+            # How: only spans where the language probabilities are close are transcribed in both
+            # languages; the runner-up wins only when its confidence is clearly higher.
+            # Why not probability alone or confidence alone: accented English is often detected
+            # as Japanese, while a Japanese rendering of English speech can score a higher avg_logprob.
+            gap = probabilities.get(ranked[0], 0.0) - probabilities.get(ranked[1], 0.0) if len(ranked) > 1 else 1.0
+            raw_segments, confidence = self._transcribe_span(model, chunk, language)
+            if gap < LANGUAGE_AMBIGUITY_MARGIN:
+                runner_up = ranked[1]
+                runner_segments, runner_confidence = self._transcribe_span(model, chunk, runner_up)
+                if runner_confidence - confidence > LOGPROB_SWITCH_MARGIN:
+                    language, raw_segments = runner_up, runner_segments
+                    switched += 1
+            counts[language] += 1
+            segments.extend(
+                SegmentData(float(segment.start) + start, float(segment.end) + start, segment.text.strip())
+                for segment in raw_segments
+                if segment.text.strip()
+            )
+            if done % 10 == 0 or done == total:
+                self.log(f"{done}/{total} 区間を文字起こししました")
+        breakdown = "、".join(f"{code} {counts[code]} 区間" for code in candidates)
+        self.log(f"言語の内訳: {breakdown}（確信度で切り替え {switched} 区間）")
+        if not segments:
+            self._warn_no_speech(source)
+        used = [code for code in candidates if counts[code]]
+        return segments, duration, "+".join(used) or self.options.language
+
+    def _transcribe_span(self, model, chunk, language: str) -> tuple[list, float]:
+        # Why not multilingual=True: it cannot be limited to the candidates and may pick zh/ko etc.
+        generator, _ = model.transcribe(
+            chunk,
+            language=language,
+            multilingual=False,
+            vad_filter=False,
+            beam_size=5,
+            condition_on_previous_text=False,
+            compression_ratio_threshold=2.4,
+            no_speech_threshold=0.6,
+        )
+        raw_segments = list(generator)
+        tokens = sum(len(segment.tokens) for segment in raw_segments)
+        if not tokens:
+            return raw_segments, float("-inf")
+        weighted = sum(segment.avg_logprob * len(segment.tokens) for segment in raw_segments)
+        return raw_segments, weighted / tokens
+
     def _transcribe_qwen(self, session: QwenAsrSession, source: Path, wav_path: Path):
         spans, duration = self._speech_spans(wav_path)
         if not spans:
@@ -395,25 +466,32 @@ class Transcriber:
         if not segments:
             self._warn_no_speech(source)
         detected = next((name for name in getattr(session, "detected_languages", []) if name), "")
+        if language_candidates(self.options.language):
+            return segments, duration, detected or "auto"
         return segments, duration, self.options.language or detected or "auto"
 
-    def _speech_spans(self, wav_path: Path) -> tuple[list[tuple[float, float]], float]:
+    def _read_wav(self, wav_path: Path):
         import numpy as np
-        from faster_whisper.vad import VadOptions, get_speech_timestamps
 
         with wave.open(str(wav_path), "rb") as wav:
-            frames = wav.getnframes()
             rate = wav.getframerate()
-            if frames == 0:
-                return [], 0.0
-            audio = np.frombuffer(wav.readframes(frames), dtype="<i2").astype(np.float32) / 32768.0
-        # How: capping chunk length keeps one generation inside the worker's max_new_tokens budget.
+            audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+        return audio, rate
+
+    def _speech_spans(self, wav_path: Path) -> tuple[list[tuple[float, float]], float]:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        audio, rate = self._read_wav(wav_path)
+        if audio.size == 0:
+            return [], 0.0
+        # How: capping span length keeps one span inside Whisper's 30 s window and inside
+        # the Qwen worker's max_new_tokens budget.
         timestamps = get_speech_timestamps(
             audio,
-            VadOptions(max_speech_duration_s=QWEN_MAX_SEGMENT_SECONDS),
+            VadOptions(max_speech_duration_s=MAX_SPAN_SECONDS),
             sampling_rate=rate,
         )
-        return [(chunk["start"] / rate, chunk["end"] / rate) for chunk in timestamps], frames / rate
+        return [(chunk["start"] / rate, chunk["end"] / rate) for chunk in timestamps], audio.size / rate
 
     def _warn_no_speech(self, source: Path) -> None:
         self.log(

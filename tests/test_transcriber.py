@@ -499,3 +499,201 @@ def test_cancel_during_external_conversion_cleans_up_without_waiting_for_forced_
 
     assert child.returncode == 130
     assert not directory.exists()
+
+
+# --- combined language (ja+en) --------------------------------------------------
+
+
+class DetectingModel:
+    """faster-whisper stand-in: detect_language answers per speech span in call order."""
+
+    def __init__(
+        self,
+        probabilities: list[list[tuple[str, float]]],
+        confidences: list[dict[str, float]] | None = None,
+    ) -> None:
+        self.probabilities = list(probabilities)
+        # avg_logprob per language for each span; equal values mean no language is more convincing.
+        self.confidences = confidences or [{} for _ in probabilities]
+        self.span_index = -1
+
+    def detect_language(self, audio=None, **_options):
+        self.span_index += 1
+        ranked = self.probabilities[self.span_index]
+        best = max(ranked, key=lambda item: item[1])
+        return best[0], best[1], ranked
+
+    def transcribe(self, _audio, language=None, **_options):
+        segment = SimpleNamespace(
+            start=0.5,
+            end=1.0,
+            text=f"said in {language}",
+            avg_logprob=self.confidences[self.span_index].get(language, -0.5),
+            tokens=[1, 2, 3],
+        )
+        return [segment], SimpleNamespace(language=language, duration=1.0)
+
+
+def _write_silent_wav(path: Path, seconds: int) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16000 * seconds)
+
+
+def _transcribe_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: DetectingModel,
+    spans: list[tuple[float, float]],
+    logs: list[str] | None = None,
+) -> dict:
+    output = tmp_path / "talk.json"
+    monkeypatch.setattr("wakeupmoji.transcriber.output_path_for", lambda *_args: output)
+    monkeypatch.setattr(
+        Transcriber, "_decode_audio", lambda _self, _source, wav_path: _write_silent_wav(wav_path, 6)
+    )
+    monkeypatch.setattr(Transcriber, "_speech_spans", lambda *_args: (spans, 6.0))
+    worker = Transcriber(
+        TranscriptionOptions(model_path=tmp_path / "model", output_format="json", language="ja+en"),
+        (lambda _message: None) if logs is None else logs.append,
+        lambda _value, _file_name: None,
+    )
+
+    worker._transcribe_one(model, Path("talk.mp3"))
+
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def test_combined_language_transcribes_each_span_in_its_most_likely_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What language each span is transcribed in, where it lands in time, and that a non-candidate winner is ignored."""
+    model = DetectingModel(
+        [
+            [("zh", 0.6), ("ja", 0.3), ("en", 0.1)],
+            [("zh", 0.5), ("en", 0.4), ("ja", 0.1)],
+        ]
+    )
+
+    data = _transcribe_json(tmp_path, monkeypatch, model, [(1.0, 2.0), (4.0, 5.0)])
+
+    assert [(s["start"], s["end"], s["text"]) for s in data["segments"]] == [
+        (1.5, 2.0, "said in ja"),
+        (4.5, 5.0, "said in en"),
+    ]
+    assert data["language"] == "ja+en"
+
+
+def test_combined_language_is_labelled_with_only_the_languages_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What language label is written when every span turned out to be English."""
+    model = DetectingModel([[("en", 0.8), ("ja", 0.1)], [("en", 0.7), ("ja", 0.2)]])
+
+    data = _transcribe_json(tmp_path, monkeypatch, model, [(1.0, 2.0), (4.0, 5.0)])
+
+    assert data["language"] == "en"
+
+
+def test_combined_language_keeps_a_clearly_detected_language_even_if_the_other_sounds_more_confident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What text is written when detection is decisive: the detected language wins over a higher en confidence."""
+    model = DetectingModel([[("ja", 0.9), ("en", 0.05)]], [{"ja": -0.9, "en": -0.1}])
+
+    data = _transcribe_json(tmp_path, monkeypatch, model, [(1.0, 2.0)])
+
+    assert [(s["text"]) for s in data["segments"]] == ["said in ja"]
+    assert data["language"] == "ja"
+
+
+def test_combined_language_switches_to_the_runner_up_when_detection_is_unsure_and_it_is_clearly_more_confident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What text and label are written when detection is unsure and en is clearly more confident."""
+    model = DetectingModel([[("ja", 0.5), ("en", 0.4)]], [{"ja": -0.74, "en": -0.40}])
+
+    data = _transcribe_json(tmp_path, monkeypatch, model, [(1.0, 2.0)])
+
+    assert [(s["text"]) for s in data["segments"]] == ["said in en"]
+    assert data["language"] == "en"
+
+
+def test_combined_language_keeps_the_detected_language_when_the_runner_up_is_only_slightly_more_confident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What text is written when detection is unsure and en is only marginally more confident."""
+    model = DetectingModel([[("ja", 0.5), ("en", 0.4)]], [{"ja": -0.45, "en": -0.40}])
+
+    data = _transcribe_json(tmp_path, monkeypatch, model, [(1.0, 2.0)])
+
+    assert [(s["text"]) for s in data["segments"]] == ["said in ja"]
+    assert data["language"] == "ja"
+
+
+def test_combined_language_log_reports_how_many_spans_were_switched_by_confidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the language breakdown log says when one of two spans was switched by confidence."""
+    model = DetectingModel(
+        [[("ja", 0.9), ("en", 0.05)], [("ja", 0.5), ("en", 0.4)]],
+        [{}, {"ja": -0.74, "en": -0.40}],
+    )
+    logs: list[str] = []
+
+    _transcribe_json(tmp_path, monkeypatch, model, [(1.0, 2.0), (4.0, 5.0)], logs)
+
+    assert any("確信度で切り替え 1 区間" in line for line in logs)
+    assert any("ja 1 区間、en 1 区間" in line for line in logs)
+
+
+def test_run_rejects_duplicated_combined_language_before_loading_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What happens for language ja+ja: a ValueError, with no model loaded."""
+    source = tmp_path / "talk.mp3"
+    source.touch()
+    monkeypatch.setattr(Transcriber, "_load_faster_whisper", _forbidden("_load_faster_whisper"))
+    worker = Transcriber(
+        TranscriptionOptions(model_path=tmp_path / "model", language="ja+ja"),
+        lambda _message: None,
+        lambda _value, _file_name: None,
+    )
+
+    with pytest.raises(ValueError):
+        worker.run([source])
+
+
+def test_qwen_receives_automatic_language_for_combined_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What language the Qwen worker is told on init when ja+en is chosen: none, so it detects by itself."""
+    received = tmp_path / "init.json"
+    script = tmp_path / "worker_record_init.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import json, sys
+            init = json.loads(sys.stdin.readline())
+            open({str(received)!r}, "w", encoding="utf-8").write(json.dumps(init))
+            sys.stdout.write(json.dumps({{"type": "ready", "runtime": "Fake"}}) + "\\n")
+            sys.stdout.flush()
+            sys.stdin.readline()
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WAKEUPMOJI_QWEN_PYTHON", sys.executable)
+    monkeypatch.setattr(transcriber_module, "qwen_worker_script", lambda: script)
+    worker = Transcriber(
+        TranscriptionOptions(model_path=tmp_path / "qwen", language="ja+en"),
+        lambda _message: None,
+        lambda _value, _file_name: None,
+    )
+
+    session, _runtime = worker._load_qwen_session()
+    session.close()
+
+    assert json.loads(received.read_text(encoding="utf-8"))["language"] is None

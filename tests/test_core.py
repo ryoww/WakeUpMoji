@@ -21,6 +21,7 @@ from wakeupmoji.core import (
     discover_models,
     format_timestamp,
     is_supported_media,
+    language_candidates,
     model_directory_name,
     output_path_for,
     qwen_runtime_python,
@@ -268,3 +269,21 @@ def test_pipe_reader_returns_only_what_has_arrived_without_blocking() -> None:
         if write_fd != -1:
             os.close(write_fd)
         os.close(read_fd)
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [("ja+en", ("ja", "en")), ("ja", None), (None, None)],
+)
+def test_language_candidates_returns_candidates_only_for_combined_language(
+    language: str | None, expected: tuple[str, ...] | None
+) -> None:
+    """What candidates are offered for a combined language, and none for a single or automatic one."""
+    assert language_candidates(language) == expected
+
+
+@pytest.mark.parametrize("language", ["ja+", "ja+ja", "ja+EN", "ja+e"])
+def test_language_candidates_rejects_malformed_combination(language: str) -> None:
+    """What is refused: a missing code, a duplicated code, or a code that is not a language code."""
+    with pytest.raises(ValueError):
+        language_candidates(language)

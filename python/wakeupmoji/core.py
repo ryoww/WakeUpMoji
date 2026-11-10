@@ -96,6 +96,15 @@ class AudioLevel:
         return self.peak < 10 ** (SILENT_PEAK_DBFS / 20)
 
 
+def language_candidates(language: str | None) -> tuple[str, ...] | None:
+    if not language or "+" not in language:
+        return None
+    codes = tuple(language.split("+"))
+    if len(set(codes)) != len(codes) or not all(re.fullmatch(r"[a-z]{2,3}", code) for code in codes):
+        raise ValueError(f"言語の組み合わせを解釈できません: {language}")
+    return codes
+
+
 def measure_audio_level(wav_path: Path) -> AudioLevel:
     import numpy as np
 

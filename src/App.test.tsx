@@ -132,6 +132,39 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: /文字起こしを開始/ })).toBeInTheDocument();
   });
 
+  it("sends ja+en as the language when Japanese plus English is selected", async () => {
+    let dragHandler: ((event: { payload: { type: string; paths: string[] } }) => void) | undefined;
+    mocks.onDragDropEvent.mockImplementation(async (handler) => {
+      dragHandler = handler;
+      return vi.fn();
+    });
+    mocks.loadModels.mockResolvedValue({
+      models: [{ name: "model", path: "E:\\models\\model", kind: "faster-whisper" }],
+      roots: ["E:\\WakeUpMoji\\models"],
+      catalog: [],
+      qwenRuntime: null,
+    });
+    mocks.spawnSidecar.mockResolvedValue({
+      child: { kill: vi.fn(), write: vi.fn() },
+      completion: new Promise<never>(() => undefined),
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+
+    render(<App />);
+    await waitFor(() => expect(dragHandler).toBeDefined());
+    await act(async () => dragHandler?.({
+      payload: { type: "drop", paths: ["C:\\recordings\\meeting.m4a"] },
+    }));
+    await screen.findByText("meeting.m4a");
+    await waitFor(() => expect(mocks.loadModels).toHaveBeenCalled());
+    const option = await screen.findByRole("option", { name: "日本語＋英語" });
+    fireEvent.change(option.closest("select") as HTMLSelectElement, { target: { value: "ja+en" } });
+    fireEvent.click(await screen.findByRole("button", { name: /文字起こしを開始/ }));
+
+    await waitFor(() => expect(mocks.spawnSidecar).toHaveBeenCalled());
+    expect(mocks.spawnSidecar.mock.calls[0][1]).toMatchObject({ language: "ja+en" });
+  });
+
   it("keeps a dropped m4a file when the sidecar scan returns no paths", async () => {
     let dragHandler: ((event: { payload: { type: string; paths: string[] } }) => void) | undefined;
     mocks.onDragDropEvent.mockImplementation(async (handler) => {
