@@ -53,7 +53,7 @@ button { color: inherit; cursor: pointer; }
 }
 
 .app-shell {
-  min-height: 100vh;
+  height: 100vh;
   padding: 14px 16px 12px;
   display: flex;
   flex-direction: column;
@@ -96,6 +96,7 @@ button { color: inherit; cursor: pointer; }
 .workspace {
   display: grid;
   grid-template-columns: minmax(400px, 1.2fr) minmax(340px, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 12px;
   min-height: 520px;
   flex: 1;
@@ -272,7 +273,8 @@ button { color: inherit; cursor: pointer; }
   border-bottom-color: var(--accent);
 }
 
-.tab-content { padding: 12px; flex: 1; overflow: auto; }
+/* flex の子は既定で中身より縮まないため、min-height: 0 にしないと overflow が効かない。 */
+.tab-content { padding: 12px; flex: 1; min-height: 0; overflow: auto; }
 .form-stack { display: flex; flex-direction: column; gap: 12px; }
 
 .form-stack label > span:not(.field-note) {
@@ -394,7 +396,6 @@ select:focus { border-color: var(--accent); }
 .installed-row small { color: var(--text-faint); font-size: 11px; word-break: break-all; }
 
 .log-view {
-  height: 100%;
   padding: 10px 12px;
   font-family: "Cascadia Mono", "Consolas", monospace;
   font-size: 12px;
@@ -490,8 +491,10 @@ select:focus { border-color: var(--accent); }
 }
 
 @media (max-width: 799px) {
-  .workspace { grid-template-columns: 1fr; }
-  .settings-panel { min-height: 480px; }
+  /* ブラウザ専用の縦積み。ここではページ全体をスクロールさせ、ログは設定パネル内で流す。 */
+  .app-shell { height: auto; min-height: 100vh; }
+  .workspace { grid-template-columns: 1fr; grid-template-rows: none; }
+  .settings-panel { height: 480px; }
 }
 
 /* OS 側で動きを抑制している場合は進捗バーの補間も止める。 */
