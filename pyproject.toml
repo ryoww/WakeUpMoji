@@ -1,0 +1,31 @@
+[project]
+name = "wakeupmoji-sidecar"
+version = "0.1.0"
+description = "Python transcription sidecar for WakeUpMoji"
+requires-python = ">=3.13"
+dependencies = [
+    "faster-whisper>=1.2.0",
+    "hf-xet>=1.6.0",
+    "huggingface-hub>=0.34.0",
+    "mcp>=2.3.0",
+]
+
+[project.scripts]
+wakeupmoji-mcp = "wakeupmoji.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.15.0",
+    "pytest>=8.4.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/wakeupmoji"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]

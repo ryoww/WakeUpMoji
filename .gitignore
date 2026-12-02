@@ -1,0 +1,16 @@
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/binaries/*.exe
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+build/
+*.spec
+output/
+.playwright-cli/
+*.tsbuildinfo
+token
