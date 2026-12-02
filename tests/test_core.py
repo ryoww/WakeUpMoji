@@ -287,3 +287,28 @@ def test_language_candidates_rejects_malformed_combination(language: str) -> Non
     """What is refused: a missing code, a duplicated code, or a code that is not a language code."""
     with pytest.raises(ValueError):
         language_candidates(language)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows environment variables")
+def test_has_nvidia_gpu_ignores_missing_program_files_variables() -> None:
+    """What GPU detection returns when a client passes a minimal environment."""
+    python_dir = Path(__file__).resolve().parents[1] / "python"
+    full_env = {**os.environ, "PYTHONPATH": str(python_dir)}
+    minimal_env = {
+        key: value
+        for key, value in full_env.items()
+        if key.upper() not in {"PROGRAMFILES", "PROGRAMW6432", "PROGRAMFILES(X86)"}
+    }
+
+    def detect(env: dict[str, str]) -> str:
+        result = subprocess.run(
+            [sys.executable, "-c", "from wakeupmoji.core import has_nvidia_gpu; print(has_nvidia_gpu())"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    assert detect(minimal_env) == detect(full_env)

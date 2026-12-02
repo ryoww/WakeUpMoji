@@ -303,18 +303,14 @@ def ffmpeg_path() -> str:
 
 
 def has_nvidia_gpu() -> bool:
-    executable = shutil.which("nvidia-smi")
-    if not executable:
+    # Why not nvidia-smi: NVML fails to initialize when PROGRAMFILES is missing, which is
+    # the case for processes started by MCP clients with a minimal environment.
+    try:
+        import ctranslate2
+
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
         return False
-    result = subprocess.run(
-        [executable, "--query-gpu=name", "--format=csv,noheader"],
-        capture_output=True,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def configure_cuda_dll_paths() -> None:
